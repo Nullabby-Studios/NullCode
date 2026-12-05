@@ -52,6 +52,12 @@ jobs:
           $env:GOOS = "linux"; $env:GOARCH = "amd64"
           go build -trimpath -ldflags "-s -w" -o dist\nullcode-linux-amd64 ./cmd/nullcode
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:GOOS = "linux"; $env:GOARCH = "arm64"
+          go build -trimpath -ldflags "-s -w" -o dist\nullcode-linux-arm64 ./cmd/nullcode
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:GOOS = "darwin"; $env:GOARCH = "amd64"
+          go build -trimpath -ldflags "-s -w" -o dist\nullcode-darwin-amd64 ./cmd/nullcode
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           $env:GOOS = "darwin"; $env:GOARCH = "arm64"
           go build -trimpath -ldflags "-s -w" -o dist\nullcode-darwin-arm64 ./cmd/nullcode
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -79,7 +85,8 @@ jobs:
           - **Portable**: download ``nullcode.exe`` and run it directly.
 
           ## Other platforms
-          - ``nullcode-linux-amd64``, ``nullcode-darwin-arm64`` - chmod +x and run.
+          - **macOS / Linux**: run the one-liner - ``curl -fsSL https://raw.githubusercontent.com/Nullabby-Studios/NullCode/main/install.sh | sh`` (installs into ~/.local/bin).
+          - Or download ``nullcode-linux-amd64`` / ``nullcode-linux-arm64`` / ``nullcode-darwin-amd64`` / ``nullcode-darwin-arm64``, chmod +x and run.
 
           First launch walks you through provider token, URL and model (saved for next time). Type /help inside.
           "@

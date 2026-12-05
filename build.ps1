@@ -19,6 +19,12 @@ Write-Host "== nullcode (linux/darwin) =="
 $env:GOOS = "linux";   $env:GOARCH = "amd64"
 go build -trimpath -ldflags "-s -w" -o dist\nullcode-linux-amd64 ./cmd/nullcode
 if ($LASTEXITCODE -ne 0) { exit 1 }
+$env:GOOS = "linux";   $env:GOARCH = "arm64"
+go build -trimpath -ldflags "-s -w" -o dist\nullcode-linux-arm64 ./cmd/nullcode
+if ($LASTEXITCODE -ne 0) { exit 1 }
+$env:GOOS = "darwin";  $env:GOARCH = "amd64"
+go build -trimpath -ldflags "-s -w" -o dist\nullcode-darwin-amd64 ./cmd/nullcode
+if ($LASTEXITCODE -ne 0) { exit 1 }
 $env:GOOS = "darwin";  $env:GOARCH = "arm64"
 go build -trimpath -ldflags "-s -w" -o dist\nullcode-darwin-arm64 ./cmd/nullcode
 if ($LASTEXITCODE -ne 0) { exit 1 }

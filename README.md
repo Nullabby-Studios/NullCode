@@ -5,10 +5,35 @@ OpenAI-compatible chat API (llama.cpp llama-server, vLLM, LM Studio, Ollama
 /v1) and uses a one-line glyph directive protocol — plus optional native
 OpenAI tool calling for frontier models.
 
+## Install
+
+One line per platform — the scripts download the latest release and install
+into your user PATH. Both take an optional version (`install.sh v0.2.0`,
+`install.ps1 -Version v0.2.0`).
+
+**Windows** (amd64) — runs `setup.exe`, installs into
+`%LOCALAPPDATA%\Programs\NullCode`:
+
+```powershell
+irm https://raw.githubusercontent.com/Nullabby-Studios/NullCode/main/install.ps1 | iex
+```
+
+**macOS** (amd64/arm64) and **Linux** (amd64/arm64) — installs into
+`~/.local/bin` (override with `PREFIX=... `):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Nullabby-Studios/NullCode/main/install.sh | sh
+```
+
+Manual, no script: grab an asset from
+[Releases](https://github.com/Nullabby-Studios/NullCode/releases) —
+`NullCode-*-setup.msi` or `setup.exe` / `nullcode.exe` for Windows,
+`nullcode-<os>-<arch>` elsewhere (`chmod +x`, put it on your PATH).
+
 ## Build
 
 ```powershell
-.\build.ps1          # dist\nullcode.exe, dist\NullCode-0.1.0-setup.msi, setup.exe (+ linux/darwin)
+.\build.ps1          # dist\nullcode.exe, dist\NullCode-0.1.0-setup.msi, setup.exe (+ linux/darwin, amd64/arm64)
 ```
 
 The `.msi` is a standard per-user Windows installer (WiX v5): it installs
