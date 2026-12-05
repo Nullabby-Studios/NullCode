@@ -36,6 +36,12 @@ Manual, no script: grab an asset from
 .\build.ps1          # dist\nullcode.exe, dist\NullCode-0.1.0-setup.msi, setup.exe (+ linux/darwin, amd64/arm64)
 ```
 
+CI builds on every push to `main` and cuts a new version when the commit is
+verified (tests + all platform builds pass): the latest `vX.Y.Z` tag's patch
+is bumped, the commit is tagged, and a release is published with the Windows
+MSI/setup.exe and the macOS/Linux binaries. Tag `vX.Y.Z` yourself for a
+chosen version.
+
 The `.msi` is a standard per-user Windows installer (WiX v5): it installs
 `nullcode.exe` into `%LOCALAPPDATA%\Programs\NullCode` and adds that folder to
 your user PATH. Install by double-clicking or `msiexec /i

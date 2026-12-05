@@ -9,15 +9,38 @@ on:
 permissions:
   contents: write
 
+# Serialize runs: version bumps and releases must not race between pushes.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history + tags for version bumping
 
       - uses: actions/setup-go@v5
         with:
           go-version: "stable"
+
+      - name: Determine version
+        shell: pwsh
+        run: |
+          # Tag pushes release the pushed tag as-is; every other verified
+          # commit on main bumps the latest tag's patch version.
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $latest = git tag --list 'v*' --sort=-v:refname | Select-Object -First 1
+            if (-not $latest) { $latest = "v0.0.0" }
+            $parts = $latest.TrimStart('v') -split '\.'
+            $ver = "{0}.{1}.{2}" -f $parts[0], $parts[1], ([int]$parts[2] + 1)
+          }
+          Write-Host "version: $ver"
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Test
         run: go test ./...
@@ -33,8 +56,7 @@ jobs:
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
-          $tag = $env:GITHUB_REF_NAME -replace '^v', ''
-          $ver = if ($tag -match '^\d') { $tag } else { '0.1.0' }
+          $ver = $env:VERSION
           & "$env:USERPROFILE\.dotnet\tools\wix.exe" build -arch x64 -d "dist=$PWD\dist" -d "version=$ver" -o "dist\NullCode-$ver-setup.msi" installer\NullCode.wxs
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
@@ -70,19 +92,30 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      - name: Create release
-        if: startsWith(github.ref, 'refs/tags/')
+      # Runs on every verified commit: tags it and publishes (or refreshes)
+      # the release with all platform assets. Pushes made with GITHUB_TOKEN
+      # do not re-trigger workflows, so this cannot loop.
+      - name: Tag and release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ env.VERSION }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = "v" + $env:VERSION
+          if (-not (git tag --list $tag)) {
+            git config user.name "nullwq"
+            git config user.email "nullwq@users.noreply.github.com"
+            git tag $tag
+            git push origin $tag
+          }
           $notes = @"
           NullCode $tag - a minimal terminal coding agent for the Nullabby model family.
 
           ## Install (Windows)
           - **MSI**: download ``NullCode-*-setup.msi`` and run it - installs to %LOCALAPPDATA%\Programs\NullCode and adds it to your user PATH (open a new terminal afterwards).
           - **Portable**: download ``nullcode.exe`` and run it directly.
+          - One-liner: ``irm https://raw.githubusercontent.com/Nullabby-Studios/NullCode/main/install.ps1 | iex``
 
           ## Other platforms
           - **macOS / Linux**: run the one-liner - ``curl -fsSL https://raw.githubusercontent.com/Nullabby-Studios/NullCode/main/install.sh | sh`` (installs into ~/.local/bin).
@@ -90,4 +123,10 @@ jobs:
 
           First launch walks you through provider token, URL and model (saved for next time). Type /help inside.
           "@
-          $assets = Get-ChildItem dist -Exclude *.wixpdb | ForEach-Object { $_.FullName }`n          gh release create $tag $assets --title "NullCode $tag" --notes $notes
+          $assets = Get-ChildItem dist -Exclude *.wixpdb | ForEach-Object { $_.FullName }
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $assets --title "NullCode $tag" --notes $notes
+          } else {
+            gh release upload $tag $assets --clobber
+          }
