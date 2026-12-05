@@ -58,6 +58,10 @@ care). Requires `dotnet tool install --global wix --version 5.0.2` to build.
 .\dist\nullcode.exe
 ```
 
+`nullcode -version` prints the build version, and the welcome screen shows
+it too (releases inject it at build time; local `.\build.ps1` builds derive
+it from git).
+
 - First launch walks you through provider token, URL and model (saved to
   `%APPDATA%\nullcode\config.json`); `/connect` adds another provider.
 - `/model` opens a modal with every connected provider's models grouped under

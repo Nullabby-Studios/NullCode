@@ -5,8 +5,13 @@ $ErrorActionPreference = "Stop"
 
 New-Item -ItemType Directory -Force dist | Out-Null
 
+# Build version: latest tag (with commit/dirty suffix), "dev" when no git.
+$ver = git describe --tags --always --dirty 2>$null
+if (-not $ver -or $LASTEXITCODE -ne 0) { $ver = "dev" }
+$ldflags = "-s -w -X main.version=$ver"
+
 Write-Host "== nullcode (windows) =="
-go build -trimpath -ldflags "-s -w" -o dist\nullcode.exe ./cmd/nullcode
+go build -trimpath -ldflags $ldflags -o dist\nullcode.exe ./cmd/nullcode
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
 Write-Host "== setup.exe (embeds dist payload) =="
@@ -17,16 +22,16 @@ if ($LASTEXITCODE -ne 0) { exit 1 }
 
 Write-Host "== nullcode (linux/darwin) =="
 $env:GOOS = "linux";   $env:GOARCH = "amd64"
-go build -trimpath -ldflags "-s -w" -o dist\nullcode-linux-amd64 ./cmd/nullcode
+go build -trimpath -ldflags $ldflags -o dist\nullcode-linux-amd64 ./cmd/nullcode
 if ($LASTEXITCODE -ne 0) { exit 1 }
 $env:GOOS = "linux";   $env:GOARCH = "arm64"
-go build -trimpath -ldflags "-s -w" -o dist\nullcode-linux-arm64 ./cmd/nullcode
+go build -trimpath -ldflags $ldflags -o dist\nullcode-linux-arm64 ./cmd/nullcode
 if ($LASTEXITCODE -ne 0) { exit 1 }
 $env:GOOS = "darwin";  $env:GOARCH = "amd64"
-go build -trimpath -ldflags "-s -w" -o dist\nullcode-darwin-amd64 ./cmd/nullcode
+go build -trimpath -ldflags $ldflags -o dist\nullcode-darwin-amd64 ./cmd/nullcode
 if ($LASTEXITCODE -ne 0) { exit 1 }
 $env:GOOS = "darwin";  $env:GOARCH = "arm64"
-go build -trimpath -ldflags "-s -w" -o dist\nullcode-darwin-arm64 ./cmd/nullcode
+go build -trimpath -ldflags $ldflags -o dist\nullcode-darwin-arm64 ./cmd/nullcode
 if ($LASTEXITCODE -ne 0) { exit 1 }
 $env:GOOS = ""; $env:GOARCH = ""
 

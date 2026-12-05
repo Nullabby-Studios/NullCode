@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 )
 
-const defaultBaseURL = "https://nullaby.org/v1"
+// defaultBaseURL is used when nothing is configured: local Ollama's
+// OpenAI-compatible endpoint, no bearer token needed. Nullaby (the shipped
+// placeholder endpoint) got discontinued as an inference provider.
+const defaultBaseURL = "http://127.0.0.1:11434/v1"
 
 // providerAuth is one saved provider: a backend URL, its bearer token and
 // the model ids imported (or probed) for it.

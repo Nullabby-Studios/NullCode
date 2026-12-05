@@ -14,7 +14,8 @@ import (
 	"github.com/nullabby/nullcode/internal/nullcode"
 )
 
-const version = "0.1.0"
+// version is overridden at build time: -ldflags "-X main.version=vX.Y.Z".
+var version = "dev"
 
 func env(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -114,7 +115,7 @@ Usage:
   nullcode [flags]
 
 Flags:
-  -base URL        OpenAI-compatible endpoint (default: saved connection, else https://nullaby.org/v1)
+  -base URL        OpenAI-compatible endpoint (default: saved connection, else local Ollama http://127.0.0.1:11434/v1)
   -key TOKEN       bearer token (or NULLCODE_API_KEY; saved on first connect)
   -model ID        model id (or NULLCODE_MODEL; picked during first connect)
   -root DIR        project root (default: current directory)
@@ -133,7 +134,7 @@ Environment:
   NULLCODE_THINK, NULLCODE_YOLO
 
 First launch opens a connect window inside the app: paste your API token,
-optionally set a URL (default https://nullaby.org/v1), then pick a model
+optionally set a URL, then pick a model
 from the ones your provider advertises. Everything is saved to your user
 config (nullcode/config.json); /connect re-opens the window and /theme
 switches light/dark. Flags and environment variables override the saved

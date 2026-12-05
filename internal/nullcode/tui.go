@@ -280,12 +280,17 @@ func (a *App) welcome() {
 	if mdl == "" {
 		mdl = "auto"
 	}
+	ver := a.cfg.Version
+	if ver == "" {
+		ver = "dev"
+	}
 	a.blocks = append(a.blocks, &Block{
 		kind:  bNotice,
 		label: "nullcode",
 		text: "A minimal coding agent for the nullabby model family.\n\n" +
-			"root   " + root + "\n" +
-			"model  " + mdl + "\n\n" +
+			"version " + ver + "\n" +
+			"root    " + root + "\n" +
+			"model   " + mdl + "\n\n" +
 			"Type a task, or /help for commands. exec, write, and patch ask for approval\n" +
 			"unless you enable /yolo. Ctrl+D quits.",
 	})
@@ -370,9 +375,9 @@ func (a *App) startAgent() {
 	}
 	a.syncCtxLimit()
 	// Only probe a backend the user actually configured (a non-default saved
-	// URL or a flag/env override). The shipped default nullaby.org is a
-	// placeholder that most users never reach, and auto-probing it just
-	// spams a "backend unreachable" notice on first launch.
+	// URL or a flag/env override). The shipped default (local Ollama) is a
+	// placeholder that most users override, and auto-probing it when nothing
+	// listens just spams a "backend unreachable" notice on first launch.
 	if a.cfg.BaseURL != "" && a.cfg.BaseURL != defaultBaseURL {
 		go a.probe(a.model)
 	}
