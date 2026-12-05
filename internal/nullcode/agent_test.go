@@ -283,3 +283,66 @@ func TestAgentDeniedWrite(t *testing.T) {
 		t.Fatalf("denied write created file: %v", err)
 	}
 }
+
+func TestSetFeaturesRefreshesSystemPrompt(t *testing.T) {
+	a := NewAgent(Config{Root: t.TempDir()}, nil)
+	a.mu.Lock()
+	a.messages = []upstream.Message{{Role: "system", Content: "stale prompt"}}
+	a.mu.Unlock()
+	a.SetFeatures([]string{"exec"}) // write/patch/read disabled
+	got := a.Snapshot()[0].Content
+	if strings.Contains(got, "write <path>") || strings.Contains(got, "patch <path>") {
+		t.Fatal("system prompt still advertises disabled packs")
+	}
+	if !strings.Contains(got, "exec <shell command>") {
+		t.Fatal("system prompt lost the enabled exec pack")
+	}
+}
+
+func TestSetSandboxRefreshesSystemPrompt(t *testing.T) {
+	a := NewAgent(Config{Root: t.TempDir()}, nil)
+	a.mu.Lock()
+	a.messages = []upstream.Message{{Role: "system", Content: "stale prompt"}}
+	a.mu.Unlock()
+	a.SetSandbox(NewSandbox(SandboxSpec{User: "u", Host: "h"}))
+	got := a.Snapshot()[0].Content
+	if !strings.Contains(got, "# Sandbox") || !strings.Contains(got, "u@h") {
+		t.Fatalf("system prompt missing sandbox section: %.120s", got)
+	}
+	a.SetSandbox(nil)
+	if strings.Contains(a.Snapshot()[0].Content, "# Sandbox") {
+		t.Fatal("sandbox section still advertised after /sandbox off")
+	}
+}
+
+func TestRunRefreshesSystemPromptPerTurn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl, _ := w.(http.Flusher)
+		b, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]string{"content": "done\n"}}}})
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		if fl != nil {
+			fl.Flush()
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := Config{BaseURL: srv.URL, Model: "test", Root: dir, MaxTokens: 64}
+	a := NewAgent(cfg, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	a.Run(ctx, "first turn")
+	stale := a.Snapshot()[0].Content
+	// Flip the packs; the next turn must see the new directive list.
+	a.SetFeatures([]string{"exec"})
+	a.Run(ctx, "second turn")
+	fresh := a.Snapshot()[0].Content
+	if fresh == stale {
+		t.Fatal("system message stayed frozen across turns")
+	}
+	if !strings.Contains(fresh, "exec <shell command>") {
+		t.Fatal("second turn did not pick up the new packs")
+	}
+}

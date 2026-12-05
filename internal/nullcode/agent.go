@@ -228,14 +228,45 @@ func (a *Agent) SetAutoApprove(v bool) { a.auto.Store(v) }
 // "native".
 func (a *Agent) SetToolMode(m string) { a.cfg.ToolMode = m }
 
-// SetFeatures replaces the enabled tool packs.
-func (a *Agent) SetFeatures(list []string) { a.features = normalizeFeatures(list) }
+// SetFeatures replaces the enabled tool packs and refreshes the system
+// message so the next request advertises the current packs.
+func (a *Agent) SetFeatures(list []string) {
+	a.features = normalizeFeatures(list)
+	a.refreshSystem()
+}
 
 // SetSandbox routes subsequent exec commands to the ssh host described by
-// the sandbox; nil restores local execution.
+// the sandbox; nil restores local execution. The system message is
+// refreshed so the model knows where exec runs.
 func (a *Agent) SetSandbox(sb *Sandbox) {
 	a.mu.Lock()
 	a.sandbox = sb
+	a.mu.Unlock()
+	a.refreshSystem()
+}
+
+// fullSystemPrompt builds the system prompt including the sandbox section,
+// so every refresh carries the same content.
+func (a *Agent) fullSystemPrompt() string {
+	sys := a.systemPrompt()
+	if sb := a.sandboxActive(); sb != nil {
+		sys += "\n# Sandbox\nThe exec tool runs on " + sb.Spec().Target() +
+			" over ssh (POSIX sh, non-interactive). Relative paths resolve under the remote home; the sandbox is chosen by the user with /sandbox."
+	}
+	return sys
+}
+
+// refreshSystem rewrites the conversation's system message from the current
+// config and enabled packs. Without this, /functions toggles and sandbox
+// changes stay frozen from the session's first turn — the model keeps
+// emitting directives for packs that are now disabled, and the resulting
+// "tool disabled" errors land straight in its context.
+func (a *Agent) refreshSystem() {
+	sys := a.fullSystemPrompt()
+	a.mu.Lock()
+	if len(a.messages) > 0 && a.messages[0].Role == "system" {
+		a.messages[0] = upstream.Message{Role: "system", Content: sys}
+	}
 	a.mu.Unlock()
 }
 
@@ -460,14 +491,14 @@ func nativeCallAction(name, argsJSON string) Action {
 func (a *Agent) Run(ctx context.Context, prompt string) {
 	defer a.emit(Event{Kind: "done"})
 	a.emit(Event{Kind: "status", Text: "thinking"})
-	sys := a.systemPrompt()
-	if sb := a.sandboxActive(); sb != nil {
-		sys += "\n# Sandbox\nThe exec tool runs on " + sb.Spec().Target() +
-			" over ssh (POSIX sh, non-interactive). Relative paths resolve under the remote home; the sandbox is chosen by the user with /sandbox."
-	}
+	sys := a.fullSystemPrompt()
 	a.mu.Lock()
-	if len(a.messages) == 0 {
-		a.messages = append(a.messages, upstream.Message{Role: "system", Content: sys})
+	// Refresh the system message every turn: /functions toggles and sandbox
+	// changes must reach the model, not stay frozen from the first turn.
+	if len(a.messages) > 0 && a.messages[0].Role == "system" {
+		a.messages[0] = upstream.Message{Role: "system", Content: sys}
+	} else {
+		a.messages = append([]upstream.Message{{Role: "system", Content: sys}}, a.messages...)
 	}
 	a.messages = append(a.messages, upstream.Message{Role: "user", Content: prompt})
 	a.mu.Unlock()
