@@ -422,9 +422,3 @@ func (u *Upstream) Stream(ctx context.Context, o Options, fn DeltaFn) (Usage, []
 	usage.FinishReason = finish
 	return usage, calls, nil
 }
-
-// Probe checks whether the backend responds.
-func (u *Upstream) Healthy(ctx context.Context) bool {
-	_, _, err := u.Models(ctx)
-	return err == nil
-}

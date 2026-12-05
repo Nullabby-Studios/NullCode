@@ -42,7 +42,7 @@ func (a *App) frame() string {
 		lines = lines[len(lines)-h:]
 	}
 	if a.connect != nil || a.functions != nil || a.palette != nil || a.picker != nil ||
-		a.choice != nil || a.sessionsM != nil {
+		a.choice != nil || a.sessionsM != nil || a.importM != nil || a.sandboxM != nil {
 		mw := w - 10
 		if mw > 84 {
 			mw = 84
@@ -62,6 +62,10 @@ func (a *App) frame() string {
 			ml = a.choiceModal(mw)
 		case a.sessionsM != nil:
 			ml = a.sessionsModal(mw)
+		case a.importM != nil:
+			ml = a.importModal(mw)
+		case a.sandboxM != nil:
+			ml = a.sandboxModal(mw)
 		default:
 			ml = a.paletteModal(mw)
 		}
@@ -94,7 +98,7 @@ func (a *App) frame() string {
 		b.WriteString(line)
 	}
 	if a.approval == nil && a.connect == nil && a.functions == nil && a.palette == nil &&
-		a.picker == nil && a.choice == nil && a.sessionsM == nil {
+		a.picker == nil && a.choice == nil && a.sessionsM == nil && a.importM == nil && a.sandboxM == nil {
 		col := a.cursorCol
 		if col < 1 {
 			col = 1
@@ -452,7 +456,7 @@ func (a *App) renderTranscript(w, h int) []string {
 
 func (a *App) blockLines(b *Block, w int) []string {
 	if b.cacheW == w && b.cacheExp == a.expanded && b.cacheLen == len(b.text) &&
-		b.cacheMeta == b.meta && b.cacheState == b.streaming {
+		b.cacheMeta == b.meta && b.cacheState == b.streaming && b.cacheMD == b.markdown {
 		return b.cache
 	}
 	var bg, labelCol, bodyCol rgb
@@ -502,16 +506,43 @@ func (a *App) blockLines(b *Block, w int) []string {
 	if width < 4 {
 		width = 4
 	}
-	// Assistant output is markdown: headings, fences, lists, tables and
-	// inline emphasis are parsed into styled lines instead of being shown
-	// raw. Tool output, results, errors and diffs stay verbatim.
-	if b.kind == bAssistant {
+	// Assistant output and markdown-file reads are markdown: headings,
+	// fences, lists, tables and inline emphasis are parsed into styled lines
+	// instead of being shown raw. Other tool output, results, errors and
+	// diffs stay verbatim.
+	useMD := b.kind == bAssistant || (b.kind == bResult && b.markdown)
+	if useMD {
 		body := fgbg(bodyCol, bg)
-		for _, ln := range mdLines(text, width, bodyCol, bg) {
+		lines := mdLines(text, width, bodyCol, bg)
+		if b.kind == bResult {
+			limit := 60
+			if a.expanded {
+				limit = 2000
+			}
+			if len(lines) > limit {
+				hidden := len(lines) - limit
+				lines = lines[:limit]
+				for _, ln := range lines {
+					out = append(out, band(w, bgc(bg), func(l *lw) {
+						l.put(body, "  ")
+						for _, s := range ln {
+							l.put(s.st.withBg(bg), s.text)
+						}
+					}))
+				}
+				msg := fmt.Sprintf("… +%d md lines (Ctrl+O to expand)", hidden)
+				out = append(out, band(w, bgc(bg), func(l *lw) {
+					l.put(fgbg(cMuted, bg), "  "+clipWidth(msg, width))
+				}))
+				b.setCache(out, w, a.expanded)
+				return out
+			}
+		}
+		for _, ln := range lines {
 			out = append(out, band(w, bgc(bg), func(l *lw) {
 				l.put(body, "  ")
 				for _, s := range ln {
-					l.put(s.st, s.text)
+					l.put(s.st.withBg(bg), s.text)
 				}
 			}))
 		}
@@ -576,6 +607,7 @@ func (b *Block) setCache(lines []string, w int, expanded bool) {
 	b.cacheLen = len(b.text)
 	b.cacheMeta = b.meta
 	b.cacheState = b.streaming
+	b.cacheMD = b.markdown
 }
 
 func metaStyle(bg rgb, meta string) sty {
@@ -795,6 +827,86 @@ func (a *App) modalLines(mw int) []string {
 	return out
 }
 
+// importModal builds the /import dialog: discovered providers with
+// checkboxes. Tab imports the checked ones; Esc cancels without touching
+// the config.
+func (a *App) importModal(mw int) []string {
+	m := a.importM
+	out := []string{modalTop(mw, "Import from agents")}
+	out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+		l.put(fgbg(cMuted, cWhite), "  "+clipWidth("endpoints + models found in other coding agents' configs", maxInt(0, mw-4)))
+	}))
+	out = append(out, band(mw, bgc(cWhite), nil))
+	if m.sel >= len(m.items) {
+		m.sel = len(m.items) - 1
+	}
+	if m.sel < 0 {
+		m.sel = 0
+	}
+	for i, it := range m.items {
+		i := i
+		mark, markSt := "[ ]", fgbg(cMuted, cWhite)
+		if m.checked[i] {
+			mark, markSt = "[x]", fgbg(cGreen, cWhite)
+		}
+		detail := providerLabel(it.BaseURL) + " · " + maskKey(it.APIKey)
+		if n := len(it.Models); n > 0 {
+			detail += fmt.Sprintf(" · %d model%s", n, pluralS(n))
+		}
+		if i == m.sel {
+			out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+				l.put(fgbg(cWhite, cBlue).boldOn(), "  ❯ ")
+				l.put(fgbg(cWhite, cBlue).boldOn(), mark+" ")
+				l.put(fgbg(cWhite, cBlue).boldOn(), clipWidth(it.Source, maxInt(0, mw-l.w-2)))
+				l.put(fgbg(cBlueSoft, cBlue), "  "+clipWidth(detail, maxInt(0, mw-l.w-4)))
+			}))
+			if len(it.Models) > 0 {
+				models := strings.Join(it.Models, ", ")
+				out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+					l.put(fgbg(cBlueSoft, cWhite), "        "+clipWidth(models, maxInt(0, mw-10)))
+				}))
+			}
+		} else {
+			out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+				l.put(fgbg(cMuted, cWhite), "    ")
+				l.put(markSt, mark+" ")
+				l.put(fgbg(cInk, cWhite), clipWidth(it.Source, maxInt(0, mw-l.w-2)))
+				l.put(fgbg(cMuted, cWhite), "  "+clipWidth(detail, maxInt(0, mw-l.w-4)))
+			}))
+		}
+	}
+	out = append(out, band(mw, bgc(cWhite), nil))
+	out = append(out, modalHint(mw, "↑↓ choose · enter toggle · a all · n none · tab import checked · esc cancel"))
+	out = append(out, modalBottom(mw))
+	return out
+}
+
+// sandboxModal builds the /sandbox dialog content for the current step.
+func (a *App) sandboxModal(mw int) []string {
+	s := a.sandboxM
+	out := []string{modalTop(mw, "SSH sandbox")}
+	out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+		l.put(fgbg(cMuted, cWhite), "  "+clipWidth("route ⟦exec⟧ to a remote machine over ssh", maxInt(0, mw-4)))
+	}))
+	out = append(out, band(mw, bgc(cWhite), nil))
+	switch s.step {
+	case 0:
+		out = append(out, modalField(mw, "Connection", string(s.target), "user@host[:port]…"))
+	case 1:
+		out = append(out, modalField(mw, "Port", string(s.port), "empty = 22"))
+	case 2:
+		out = append(out, modalField(mw, "Identity", string(s.key), "key path — empty = agent/default keys"))
+	case 3:
+		out = append(out, modalField(mw, "Password", maskInput(string(s.pass)), "login password / key passphrase"))
+	case 4:
+		out = append(out, modalField(mw, "Remote dir", string(s.dir), "empty = home"))
+	}
+	out = append(out, band(mw, bgc(cWhite), nil))
+	out = append(out, modalHint(mw, "enter continue · esc cancel"))
+	out = append(out, modalBottom(mw))
+	return out
+}
+
 // functionsModal builds the /functions dialog: toggle tool packs.
 func (a *App) functionsModal(mw int) []string {
 	f := a.functions
@@ -846,6 +958,9 @@ func (a *App) renderFooter(w int) string {
 	}
 	var right []seg
 	sep := seg{" · ", fgbg(cMuted, cCloud)}
+	if a.sandbox != nil {
+		right = append(right, seg{a.sandbox.Spec().label(), fgbg(cCoral, cCloud).boldOn()})
+	}
 	if a.yolo {
 		right = append(right, seg{"yolo", fgbg(cCoral, cCloud).boldOn()})
 	}

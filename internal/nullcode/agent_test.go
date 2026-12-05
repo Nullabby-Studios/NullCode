@@ -84,8 +84,8 @@ func TestActionResultEnvelope(t *testing.T) {
 
 func TestProtocolPromptTeachesToolChaining(t *testing.T) {
 	a := NewAgent(Config{
-		Root:    t.TempDir(),
-		Model:   "tiny-model", // not a frontier family -> protocol mode
+		Root:     t.TempDir(),
+		Model:    "tiny-model", // not a frontier family -> protocol mode
 		Features: []string{"exec", "read", "write", "patch", "list", "search"},
 	}, nil)
 	p := a.systemPrompt()

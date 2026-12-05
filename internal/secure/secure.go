@@ -45,11 +45,6 @@ func CanonicalJSON(v any) ([]byte, error) {
 	return json.Marshal(v)
 }
 
-func SHA256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
 // ---- Ed25519 identities ----
 
 // Identity is an Ed25519 keypair. Studio root identities sign manifests;

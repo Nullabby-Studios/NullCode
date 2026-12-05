@@ -80,14 +80,3 @@ func IsLoopbackHost(host string) bool {
 // address (127.0.0.0/8, ::1). Empty for hostnames: "localhost" and friends
 // are DNS-resolvable, and DNS answers can be faked — strict mode accepts
 // only IP literals so nothing is ever resolved.
-func LoopbackIPLiteral(host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return ip.String()
-	}
-	return ""
-}

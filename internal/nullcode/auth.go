@@ -9,15 +9,18 @@ import (
 
 const defaultBaseURL = "https://nullaby.org/v1"
 
-// providerAuth is one saved provider: a backend URL and its bearer token.
+// providerAuth is one saved provider: a backend URL, its bearer token and
+// the model ids imported (or probed) for it.
 type providerAuth struct {
-	BaseURL string `json:"base_url,omitempty"`
-	APIKey  string `json:"api_key,omitempty"`
+	BaseURL string   `json:"base_url,omitempty"`
+	APIKey  string   `json:"api_key,omitempty"`
+	Models  []string `json:"models,omitempty"`
 }
 
 // authConfig is what NullCode persists after the first-launch connect:
 // the active provider URL, bearer token, model, and the full provider list,
-// in the user config dir.
+// in the user config dir. The sandbox spec (and its optional password) is
+// stored in the same 0600 file as the provider tokens.
 type authConfig struct {
 	BaseURL         string         `json:"base_url,omitempty"`
 	APIKey          string         `json:"api_key,omitempty"`
@@ -28,6 +31,7 @@ type authConfig struct {
 	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
 	ContextTokens   int            `json:"context_tokens,omitempty"`
 	Providers       []providerAuth `json:"providers,omitempty"`
+	Sandbox         *SandboxSpec   `json:"sandbox,omitempty"`
 }
 
 func authPath() (string, error) {

@@ -78,7 +78,11 @@ func mdLines(text string, width int, fg, bg rgb) []mdLine {
 				i++
 			}
 			bar := frag{"▏ ", fgc(cMuted)}
-			for j, ln := range wrapFrags(mdInline(strings.TrimSpace(strings.Join(quote, " ")), fg, bg), width, width-2) {
+			quoted := mdInline(strings.TrimSpace(strings.Join(quote, " ")), fg, bg)
+			for i := range quoted {
+				quoted[i].st = quoted[i].st.italicOn()
+			}
+			for j, ln := range wrapFrags(quoted, width, width-2) {
 				if j == 0 {
 					out = append(out, append(mdLine{bar}, ln...))
 				} else {
@@ -265,9 +269,19 @@ func mdListItemLines(it mdItem, width int, fg, bg rgb) []mdLine {
 	return lines
 }
 
+// panelFor picks the markdown code-panel background for the active theme:
+// a raised card in dark mode, a blue-tinted chip in light mode.
+func panelFor(bg rgb) rgb {
+	if themeDark {
+		return cWhite
+	}
+	return cBlueSoft
+}
+
 func mdCodeLines(code []string, width int, bg rgb) []mdLine {
-	gutter := fgc(cLine)
-	codeSt := fgc(cBlueDeep)
+	panel := panelFor(bg)
+	gutter := fgbg(cLine, panel)
+	codeSt := fgbg(cBlueDeep, panel)
 	var out []mdLine
 	for _, ln := range code {
 		ln = strings.TrimRight(ln, " ")

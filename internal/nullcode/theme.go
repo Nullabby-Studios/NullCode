@@ -111,13 +111,24 @@ type sty struct {
 	underline bool
 }
 
-func fgc(c rgb) sty        { return sty{fg: c, hasFg: true} }
-func bgc(c rgb) sty        { return sty{bg: c, hasBg: true} }
-func fgbg(f, b rgb) sty    { return sty{fg: f, bg: b, hasFg: true, hasBg: true} }
-func (s sty) boldOn() sty  { s.bold = true; return s }
-func (s sty) dimOn() sty   { s.dim = true; return s }
+func fgc(c rgb) sty         { return sty{fg: c, hasFg: true} }
+func bgc(c rgb) sty         { return sty{bg: c, hasBg: true} }
+func fgbg(f, b rgb) sty     { return sty{fg: f, bg: b, hasFg: true, hasBg: true} }
+func (s sty) boldOn() sty   { s.bold = true; return s }
+func (s sty) dimOn() sty    { s.dim = true; return s }
 func (s sty) italicOn() sty { s.italic = true; return s }
-func (s sty) underOn() sty { s.underline = true; return s }
+func (s sty) underOn() sty  { s.underline = true; return s }
+
+// withBg fills in the block's background when a style has none, so painted
+// text never lets the terminal's default (black/white) background bleed
+// through the colored transcript bands.
+func (s sty) withBg(b rgb) sty {
+	if !s.hasBg {
+		s.bg = b
+		s.hasBg = true
+	}
+	return s
+}
 
 func (s sty) prefix() string {
 	var b strings.Builder
@@ -150,13 +161,6 @@ func (s sty) prefix() string {
 	}
 	b.WriteByte('m')
 	return b.String()
-}
-
-func (s sty) paint(text string) string {
-	if text == "" {
-		return ""
-	}
-	return s.prefix() + text + "\x1b[0m"
 }
 
 const ansiReset = "\x1b[0m"

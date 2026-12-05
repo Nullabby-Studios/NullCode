@@ -33,6 +33,11 @@ care). Requires `dotnet tool install --global wix --version 5.0.2` to build.
   provider headers, with a search bar. Picking a model from another provider
   switches the endpoint.
 - `/` opens the command palette (`/help`, `/functions`, `/tools`, `/init`,
-  `/sessions`, `/theme`, …).
+  `/sessions`, `/theme`, …). `/import` discovers provider configs left by
+  other coding agents (Codex, Claude Code, Gemini CLI, Aider, Goose, Crush,
+  OpenCode, Zed …) and adds the endpoints — plus the model ids each harness
+  had configured, shown and confirmed in the dialog — to NullCode. `/sandbox
+  user@host[:port]` (or the guided dialog) routes `⟦exec⟧` to that machine
+  over ssh — key, password, or agent auth — `/sandbox off` returns to local.
 - The agent acts through one-line directives (`⟦exec⟧`, `⟦write⟧`,
   `⟦patch⟧`, `⟦done⟧`, …) or native tool calls — switchable with `/tools`.

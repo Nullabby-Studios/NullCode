@@ -51,11 +51,13 @@ type Event struct {
 	Action   Action
 	Meta     string
 	Usage    int64
+	Markdown bool   // output body is markdown; render it styled
 	Provider string // backend URL a model list belongs to
 	CtxHint  int    // context window hint advertised by the provider
 	Models   []string
 	Approval *Approval
 	Ask      *AskPrompt
+	Sandbox  *Sandbox // sandbox created/verified by a /sandbox check
 }
 
 // Approval asks the TUI to allow a mutating tool call.
@@ -73,13 +75,14 @@ type AskPrompt struct {
 
 // ActionResult is one tool result fed back to the model.
 type ActionResult struct {
-	Tool    string
-	Arg     string
-	Status  string
-	Body    string
-	Added   int
-	Removed int
-	Emitted bool // Body was already streamed to the UI
+	Tool     string
+	Arg      string
+	Status   string
+	Body     string
+	Added    int
+	Removed  int
+	Emitted  bool // Body was already streamed to the UI
+	Markdown bool // Body is a markdown document; render it styled
 }
 
 // native renders a tool result as plain text for native tool-calling models.
@@ -135,6 +138,8 @@ type Agent struct {
 	shell    string
 	shellArg func(string) []string
 	features map[string]bool
+
+	sandbox *Sandbox // nil = local exec; when set, exec runs over ssh
 }
 
 // NewAgent constructs an agent bound to an OpenAI-compatible endpoint.
@@ -225,6 +230,21 @@ func (a *Agent) SetToolMode(m string) { a.cfg.ToolMode = m }
 
 // SetFeatures replaces the enabled tool packs.
 func (a *Agent) SetFeatures(list []string) { a.features = normalizeFeatures(list) }
+
+// SetSandbox routes subsequent exec commands to the ssh host described by
+// the sandbox; nil restores local execution.
+func (a *Agent) SetSandbox(sb *Sandbox) {
+	a.mu.Lock()
+	a.sandbox = sb
+	a.mu.Unlock()
+}
+
+// sandboxActive returns the current sandbox, if any.
+func (a *Agent) sandboxActive() *Sandbox {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sandbox
+}
 
 // Snapshot returns a copy of the conversation for session persistence.
 func (a *Agent) Snapshot() []upstream.Message {
@@ -440,9 +460,14 @@ func nativeCallAction(name, argsJSON string) Action {
 func (a *Agent) Run(ctx context.Context, prompt string) {
 	defer a.emit(Event{Kind: "done"})
 	a.emit(Event{Kind: "status", Text: "thinking"})
+	sys := a.systemPrompt()
+	if sb := a.sandboxActive(); sb != nil {
+		sys += "\n# Sandbox\nThe exec tool runs on " + sb.Spec().Target() +
+			" over ssh (POSIX sh, non-interactive). Relative paths resolve under the remote home; the sandbox is chosen by the user with /sandbox."
+	}
 	a.mu.Lock()
 	if len(a.messages) == 0 {
-		a.messages = append(a.messages, upstream.Message{Role: "system", Content: a.systemPrompt()})
+		a.messages = append(a.messages, upstream.Message{Role: "system", Content: sys})
 	}
 	a.messages = append(a.messages, upstream.Message{Role: "user", Content: prompt})
 	a.mu.Unlock()
@@ -528,7 +553,7 @@ func (a *Agent) runNative(ctx context.Context) {
 				a.emit(Event{Kind: "action", Action: act})
 				res = a.runAction(ctx, act)
 				if res.Body != "" && !res.Emitted {
-					a.emit(Event{Kind: "output", Text: res.Body + "\n"})
+					a.emit(Event{Kind: "output", Text: res.Body + "\n", Markdown: res.Markdown})
 				}
 				a.emit(Event{Kind: "action_done", Action: Action{Kind: res.Tool, Arg: res.Arg}, Meta: res.Status})
 				if res.Status == "denied" {
@@ -649,7 +674,7 @@ func (a *Agent) runProtocol(ctx context.Context) {
 			}
 			res := a.runAction(ctx, act)
 			if res.Body != "" && !res.Emitted {
-				a.emit(Event{Kind: "output", Text: res.Body + "\n"})
+				a.emit(Event{Kind: "output", Text: res.Body + "\n", Markdown: res.Markdown})
 			}
 			a.emit(Event{Kind: "action_done", Action: Action{Kind: res.Tool, Arg: res.Arg}, Meta: res.Status})
 			results.WriteString(res.envelope())
@@ -762,6 +787,9 @@ func (a *Agent) runAction(ctx context.Context, act Action) ActionResult {
 			return ActionResult{Tool: "exec", Arg: act.Arg, Status: "denied", Body: "the user denied this command"}
 		}
 		a.emit(Event{Kind: "status", Text: "running"})
+		if sb := a.sandboxActive(); sb != nil {
+			return a.execRemote(sb, ctx, act.Arg)
+		}
 		return a.exec(ctx, act.Arg)
 	case "read":
 		return a.read(act.Arg)
@@ -930,6 +958,22 @@ func (a *Agent) exec(parent context.Context, cmdline string) ActionResult {
 	return ActionResult{Tool: "exec", Arg: cmdline, Status: status, Body: strings.TrimRight(body, "\n"), Emitted: true}
 }
 
+// execRemote runs the command on the ssh sandbox, streaming output like the
+// local exec does.
+func (a *Agent) execRemote(sb *Sandbox, ctx context.Context, cmdline string) ActionResult {
+	limit := a.cfg.MaxResultChars
+	body, status := sb.Run(ctx, a.cfg.Timeout, limit, cmdline, func(s string) {
+		a.emit(Event{Kind: "output", Text: s})
+	})
+	if body == "(no output)" {
+		a.emit(Event{Kind: "output", Text: "(no output)\n"})
+	}
+	if status == "error" {
+		a.emit(Event{Kind: "output", Text: body + "\n"})
+	}
+	return ActionResult{Tool: "exec", Arg: cmdline, Status: status, Body: body, Emitted: true}
+}
+
 func (a *Agent) resolve(p string) (string, error) {
 	p = unquotePath(p)
 	if p == "" {
@@ -1008,8 +1052,9 @@ func (a *Agent) read(arg string) ActionResult {
 	if truncated {
 		body += fmt.Sprintf("\n…[truncated: %d of %d bytes shown]…", max, st.Size())
 	}
-	a.emit(Event{Kind: "output", Text: body + "\n"})
-	return ActionResult{Tool: "read", Arg: arg, Status: "ok", Body: body, Emitted: true}
+	md := strings.EqualFold(filepath.Ext(path), ".md")
+	a.emit(Event{Kind: "output", Text: body + "\n", Markdown: md})
+	return ActionResult{Tool: "read", Arg: arg, Status: "ok", Body: body, Emitted: true, Markdown: md}
 }
 
 func (a *Agent) write(arg, body string) ActionResult {

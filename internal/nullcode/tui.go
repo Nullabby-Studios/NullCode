@@ -35,6 +35,7 @@ type Block struct {
 	text      string
 	meta      string
 	streaming bool
+	markdown  bool // render the body through the markdown parser
 
 	cache      []string
 	cacheW     int
@@ -42,6 +43,7 @@ type Block struct {
 	cacheLen   int
 	cacheMeta  string
 	cacheState bool
+	cacheMD    bool
 }
 
 // App is the NullCode terminal UI.
@@ -81,6 +83,8 @@ type App struct {
 	picker    *modelPicker
 	choice    *choicePicker
 	sessionsM *sessionsState
+	importM   *importState
+	sandboxM  *sandboxState
 	ask       *AskPrompt
 	needsAuth bool
 	authFile  string
@@ -93,6 +97,7 @@ type App struct {
 	providerModels map[string][]string
 	providerCtx    map[string]int
 	models         []string
+	sandbox        *Sandbox // active ssh sandbox, nil = local exec
 
 	events chan Event
 	keys   chan key
@@ -168,6 +173,28 @@ type connectState struct {
 	curModel string
 }
 
+// importState is the /import dialog: providers discovered in other coding
+// agents' configs, each with a checkbox. Every item starts checked; Tab
+// imports the checked ones, Esc cancels — nothing is imported unseen.
+type importState struct {
+	sel     int
+	items   []importCandidate
+	checked []bool
+}
+
+// sandboxState is the /sandbox dialog: it walks through the connection
+// (user@host), optional port, identity (key path), optional password and
+// remote dir, then dials and verifies before rerouting exec.
+type sandboxState struct {
+	step   int // 0 connection, 1 port, 2 identity, 3 password, 4 remote dir
+	target []rune
+	port   []rune
+	key    []rune
+	pass   []rune
+	dir    []rune
+	status string
+}
+
 // Run starts the NullCode TUI.
 func Run(cfg Config) error {
 	if cfg.Root == "" {
@@ -217,6 +244,17 @@ func Run(cfg Config) error {
 	if len(provs) == 0 && cfg.BaseURL != "" && cfg.APIKey != "" {
 		provs = []providerAuth{{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey}}
 	}
+	// Imported model lists ride along with each saved provider.
+	pmodels := map[string][]string{}
+	for _, p := range provs {
+		if len(p.Models) > 0 {
+			pmodels[p.BaseURL] = p.Models
+		}
+	}
+	var sandbox *Sandbox
+	if saved.Sandbox != nil {
+		sandbox = NewSandbox(*saved.Sandbox)
+	}
 	a := &App{
 		cfg:            cfg,
 		model:          cfg.Model,
@@ -229,7 +267,8 @@ func Run(cfg Config) error {
 		sessStart:      time.Now(),
 		needsAuth:      !hasSaved && cfg.APIKey == "",
 		providers:      provs,
-		providerModels: map[string][]string{},
+		providerModels: pmodels,
+		sandbox:        sandbox,
 	}
 	a.welcome()
 	return a.run()
@@ -326,6 +365,9 @@ func (a *App) post(e Event) {
 
 func (a *App) startAgent() {
 	a.agent = NewAgent(a.cfg, a.post)
+	if a.sandbox != nil {
+		a.agent.SetSandbox(a.sandbox)
+	}
 	a.syncCtxLimit()
 	// Only probe a backend the user actually configured (a non-default saved
 	// URL or a flag/env override). The shipped default nullaby.org is a
@@ -469,6 +511,11 @@ func (a *App) saveConfig() error {
 		}
 	}
 	sort.Strings(feats)
+	var sb *SandboxSpec
+	if a.sandbox != nil {
+		s := a.sandbox.Spec()
+		sb = &s
+	}
 	return saveAuthTo(a.authFile, authConfig{
 		BaseURL:         a.cfg.BaseURL,
 		APIKey:          a.cfg.APIKey,
@@ -479,6 +526,7 @@ func (a *App) saveConfig() error {
 		ReasoningEffort: a.cfg.ReasoningEffort,
 		ContextTokens:   a.cfg.ContextTokens,
 		Providers:       a.providers,
+		Sandbox:         sb,
 	})
 }
 
@@ -494,7 +542,7 @@ func (a *App) finishConnect(model string) {
 		}
 		a.model = model
 		a.cfg.Model = model
-		a.upsertProvider(a.cfg.BaseURL, a.cfg.APIKey)
+		a.upsertProvider(a.cfg.BaseURL, a.cfg.APIKey, c.models)
 		if c.models != nil {
 			if a.providerModels == nil {
 				a.providerModels = map[string][]string{}
@@ -513,6 +561,297 @@ func (a *App) finishConnect(model string) {
 		if a.agent == nil {
 			a.startAgent()
 		}
+	}
+}
+
+// beginImport scans other coding agents' configs and opens the verification
+// dialog with the endpoints that are not connected yet.
+func (a *App) beginImport() {
+	all := scanAgentImports()
+	var items []importCandidate
+	for _, c := range all {
+		if !a.alreadyConnected(c) {
+			items = append(items, c)
+		}
+	}
+	if len(items) == 0 {
+		msg := "nothing new found — other agents' configs carried no new endpoints or models"
+		if len(all) > 0 {
+			msg = fmt.Sprintf("all %d discovered endpoint%s are already connected", len(all), pluralS(len(all)))
+		}
+		a.appendBlock(bNotice, "notice", msg, "", false)
+		return
+	}
+	m := &importState{items: items, checked: make([]bool, len(items))}
+	for i := range m.checked {
+		m.checked[i] = true
+	}
+	a.importM = m
+}
+
+func (a *App) handleImportKey(k key) {
+	m := a.importM
+	switch k.typ {
+	case "up":
+		if m.sel > 0 {
+			m.sel--
+		}
+	case "down":
+		if m.sel < len(m.items)-1 {
+			m.sel++
+		}
+	case "rune":
+		switch k.r {
+		case 'a', 'A':
+			for i := range m.checked {
+				m.checked[i] = true
+			}
+		case 'n', 'N':
+			for i := range m.checked {
+				m.checked[i] = false
+			}
+		}
+	case "enter":
+		if m.sel >= 0 && m.sel < len(m.checked) {
+			m.checked[m.sel] = !m.checked[m.sel]
+		}
+	case "tab":
+		var picked []importCandidate
+		for i, ok := range m.checked {
+			if ok {
+				picked = append(picked, m.items[i])
+			}
+		}
+		a.importM = nil
+		a.applyImport(picked)
+	case "esc", "ctrl-c":
+		a.importM = nil
+	case "ctrl-d":
+		a.shutdown()
+	}
+}
+
+// applyImport connects the verified providers, seeds their imported model
+// lists into /model, and probes live lists in the background (a successful
+// probe replaces the seed; on failure the imported list stands).
+func (a *App) applyImport(picked []importCandidate) {
+	bySrc := map[string]int{}
+	imported := 0
+	for _, c := range picked {
+		a.upsertProvider(c.BaseURL, c.APIKey, c.Models)
+		if len(c.Models) > 0 {
+			if a.providerModels == nil {
+				a.providerModels = map[string][]string{}
+			}
+			a.providerModels[c.BaseURL] = c.Models
+			imported += len(c.Models)
+		}
+		bySrc[c.Source]++
+	}
+	if len(bySrc) == 0 {
+		a.appendBlock(bNotice, "notice", "nothing selected — nothing imported", "", false)
+		return
+	}
+	srcs := make([]string, 0, len(bySrc))
+	for s := range bySrc {
+		srcs = append(srcs, s)
+	}
+	sort.Strings(srcs)
+	msg := fmt.Sprintf("imported %d provider%s from %s — /model to browse",
+		len(picked), pluralS(len(picked)), strings.Join(srcs, ", "))
+	if imported > 0 {
+		msg = fmt.Sprintf("imported %d provider%s (%d model%s) from %s — /model to browse",
+			len(picked), pluralS(len(picked)), imported, pluralS(imported), strings.Join(srcs, ", "))
+	}
+	if err := a.saveConfig(); err != nil {
+		msg += " (not saved: " + err.Error() + ")"
+	}
+	a.appendBlock(bNotice, "login", msg, "", false)
+	for _, c := range picked {
+		a.probeProviderModels(c.BaseURL, c.APIKey)
+	}
+}
+
+// probeProviderModels fetches one provider's model list asynchronously.
+func (a *App) probeProviderModels(base, key string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		models, hint, err := upstream.New(base, key).Models(ctx)
+		e := Event{Kind: "models", Provider: base}
+		if err == nil {
+			e.Models = models
+			e.CtxHint = hint
+		}
+		a.post(e)
+	}()
+}
+
+func pluralS(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+// sandboxCommand: /sandbox off turns the ssh sandbox off; /sandbox
+// user@host[:port] reconnects with saved/default credentials; with no args
+// the guided dialog walks through connection and auth.
+func (a *App) sandboxCommand(args []string) {
+	if len(args) > 0 {
+		if strings.EqualFold(args[0], "off") {
+			a.disconnectSandbox()
+			return
+		}
+		spec := strings.TrimSpace(args[0])
+		if len(args) > 1 {
+			if port := strings.TrimSpace(args[1]); port != "" && !strings.Contains(spec, ":") {
+				spec += ":" + port
+			}
+		}
+		a.activateSandboxFromString(spec, sandboxState{})
+		return
+	}
+	if a.sandboxM != nil {
+		return
+	}
+	a.sandboxM = &sandboxState{}
+}
+
+// activateSandboxFromString parses a connection string (carrying any preset
+// auth fields) and dials it.
+func (a *App) activateSandboxFromString(spec string, preset sandboxState) {
+	tgt := strings.TrimSpace(spec)
+	if tgt == "" {
+		a.appendBlock(bNotice, "notice", "usage: /sandbox [user@host[:port]|off]", "", false)
+		return
+	}
+	user, host, port, err := parseSandboxTarget(tgt)
+	if err != nil {
+		a.appendBlock(bError, "error", "sandbox: "+err.Error(), "", false)
+		return
+	}
+	full := SandboxSpec{
+		User:     user,
+		Host:     host,
+		Port:     port,
+		KeyPath:  strings.TrimSpace(string(preset.key)),
+		Password: string(preset.pass),
+		Dir:      strings.TrimSpace(string(preset.dir)),
+	}
+	a.dialSandbox(full)
+}
+
+// dialSandbox activates the sandbox after a successful handshake.
+func (a *App) dialSandbox(spec SandboxSpec) {
+	if a.agent == nil {
+		a.startAgent()
+	}
+	sb := NewSandbox(spec)
+	a.busy = true
+	a.status = "connecting to " + spec.Target()
+	go func() {
+		fp, err := sb.dial()
+		e := Event{Kind: "sandbox_check", Sandbox: sb}
+		if err != nil {
+			e.Text = friendlySSHErr(err).Error()
+		}
+		e.Meta = fp
+		a.post(e)
+	}()
+}
+
+// disconnectSandbox closes the ssh sandbox and restores local exec.
+func (a *App) disconnectSandbox() {
+	if a.sandbox != nil {
+		a.sandbox.Close()
+		a.sandbox = nil
+	}
+	if a.agent != nil {
+		a.agent.SetSandbox(nil)
+	}
+	a.sandboxM = nil
+	msg := "sandbox off — exec runs locally"
+	if err := a.saveConfig(); err != nil && !a.quiet {
+		msg += " (not saved: " + err.Error() + ")"
+	}
+	a.appendBlock(bNotice, "notice", msg, "", false)
+}
+
+func (a *App) handleSandboxKey(k key) {
+	s := a.sandboxM
+	switch k.typ {
+	case "rune":
+		if k.r < 32 {
+			return
+		}
+		switch s.step {
+		case 0:
+			s.target = append(s.target, k.r)
+		case 1:
+			s.port = append(s.port, k.r)
+		case 2:
+			s.key = append(s.key, k.r)
+		case 3:
+			s.pass = append(s.pass, k.r)
+		case 4:
+			s.dir = append(s.dir, k.r)
+		}
+	case "paste":
+		txt := sanitizeText(strings.ReplaceAll(k.text, "\r\n", " "))
+		txt = strings.ReplaceAll(txt, "\n", " ")
+		txt = strings.ReplaceAll(txt, "\r", " ")
+		if txt == "" {
+			return
+		}
+		switch s.step {
+		case 0:
+			s.target = append(s.target, []rune(txt)...)
+		case 1:
+			s.port = append(s.port, []rune(txt)...)
+		case 2:
+			s.key = append(s.key, []rune(txt)...)
+		case 3:
+			s.pass = append(s.pass, []rune(txt)...)
+		case 4:
+			s.dir = append(s.dir, []rune(txt)...)
+		}
+	case "backspace":
+		pop := func(r *[]rune) {
+			if len(*r) > 0 {
+				*r = (*r)[:len(*r)-1]
+			}
+		}
+		switch s.step {
+		case 0:
+			pop(&s.target)
+		case 1:
+			pop(&s.port)
+		case 2:
+			pop(&s.key)
+		case 3:
+			pop(&s.pass)
+		case 4:
+			pop(&s.dir)
+		}
+	case "enter":
+		if s.step < 4 {
+			s.step++
+			return
+		}
+		// Finish: combine the connection, port and presets, then dial.
+		sbx := *s
+		a.sandboxM = nil
+		spec := strings.TrimSpace(string(sbx.target))
+		if port := strings.TrimSpace(string(sbx.port)); port != "" && !strings.Contains(spec, "]") &&
+			!strings.Contains(spec, ":") {
+			spec += ":" + port
+		}
+		a.activateSandboxFromString(spec, sbx)
+	case "esc", "ctrl-c":
+		a.sandboxM = nil
+	case "ctrl-d":
+		a.shutdown()
 	}
 }
 
@@ -569,7 +908,7 @@ func (a *App) handleEvent(e Event) {
 			b.meta = e.Meta
 		}
 	case "output":
-		a.appendStream(bResult, "result", e.Text)
+		a.appendStreamMD(bResult, "result", e.Text, e.Markdown)
 	case "diff":
 		a.stopStreaming()
 		a.appendBlock(bDiff, "diff", e.Text, e.Meta, false)
@@ -631,6 +970,37 @@ func (a *App) handleEvent(e Event) {
 				c.sel = 0
 			}
 		}
+	case "sandbox_check":
+		a.busy = false
+		a.status = "idle"
+		if e.Sandbox == nil {
+			break
+		}
+		if e.Text != "" {
+			a.appendBlock(bError, "error", "sandbox connect failed: "+e.Text, "", false)
+			return
+		}
+		spec := e.Sandbox.Spec()
+		a.sandbox = e.Sandbox
+		if a.agent != nil {
+			a.agent.SetSandbox(e.Sandbox)
+		}
+		msg := "sandbox connected: " + spec.Target() + " — ⟦exec⟧ now runs there"
+		switch {
+		case spec.KeyPath != "":
+			msg += " (identity " + spec.KeyPath + ")"
+		case spec.Password != "":
+			msg += " (password auth)"
+		default:
+			msg += " (agent / default keys)"
+		}
+		if e.Meta != "" {
+			msg += "\nhost key " + e.Meta + " (accepted, not verified)"
+		}
+		if err := a.saveConfig(); err != nil && !a.quiet {
+			msg += "\n(not saved: " + err.Error() + ")"
+		}
+		a.appendBlock(bNotice, "sandbox", msg, "", false)
 	case "approval":
 		a.stopStreaming()
 		if a.yolo {
@@ -676,6 +1046,22 @@ func (a *App) appendStream(k blockKind, label, delta string) {
 	}
 	a.stopStreaming()
 	a.appendBlock(k, label, delta, "", true)
+}
+
+// appendStreamMD streams like appendStream and marks the block for markdown
+// rendering (tool output that is a markdown document).
+func (a *App) appendStreamMD(k blockKind, label, delta string, md bool) {
+	if delta == "" {
+		return
+	}
+	if b := a.lastBlock(); b != nil && b.kind == k && b.streaming {
+		b.text += delta
+		b.markdown = b.markdown || md
+		return
+	}
+	a.stopStreaming()
+	a.appendBlock(k, label, delta, "", true)
+	a.lastBlock().markdown = md
 }
 
 func (a *App) stopStreaming() {
@@ -793,6 +1179,14 @@ func (a *App) handleKey(k key) {
 	}
 	if a.sessionsM != nil {
 		a.handleSessionsKey(k)
+		return
+	}
+	if a.importM != nil {
+		a.handleImportKey(k)
+		return
+	}
+	if a.sandboxM != nil {
+		a.handleSandboxKey(k)
 		return
 	}
 	if a.ask != nil {
@@ -1006,6 +1400,8 @@ var slashCommands = []compItem{
 	{"/expand", "show full tool output and reasoning"},
 	{"/reasoning", "show or hide thinking blocks"},
 	{"/connect", "connect a provider (token, URL, model)"},
+	{"/import", "import providers & models from other agents"},
+	{"/sandbox", "route exec to an ssh host"},
 	{"/theme", "switch light/dark theme"},
 	{"/status", "backend and session details"},
 	{"/quit", "leave NullCode"},
@@ -1156,15 +1552,19 @@ func (a *App) providerFor(base string) (providerAuth, bool) {
 	return providerAuth{}, false
 }
 
-// upsertProvider adds a provider to the saved list or updates its token.
-func (a *App) upsertProvider(base, key string) {
+// upsertProvider adds a provider to the saved list or updates its token and
+// model list.
+func (a *App) upsertProvider(base, key string, models []string) {
 	for i, p := range a.providers {
 		if p.BaseURL == base {
 			a.providers[i].APIKey = key
+			if len(models) > 0 {
+				a.providers[i].Models = models
+			}
 			return
 		}
 	}
-	a.providers = append(a.providers, providerAuth{BaseURL: base, APIKey: key})
+	a.providers = append(a.providers, providerAuth{BaseURL: base, APIKey: key, Models: models})
 }
 
 // connectSelect moves a selection to the nearest model row (skipping group
@@ -1183,7 +1583,7 @@ func (a *App) beginPicker() {
 	// Fetch the model list for every saved provider that has none yet.
 	var pending []providerAuth
 	for _, p := range a.providers {
-		if _, ok := a.providerModels[p.BaseURL]; !ok {
+		if len(a.providerModels[p.BaseURL]) == 0 {
 			pending = append(pending, p)
 		}
 	}
@@ -1724,6 +2124,17 @@ func (a *App) command(text string) {
 			return
 		}
 		a.beginConnect()
+	case "/import":
+		if a.busy {
+			a.appendBlock(bNotice, "notice", "wait for the current turn before importing", "", false)
+			return
+		}
+		if a.importM != nil {
+			return
+		}
+		a.beginImport()
+	case "/sandbox", "/ssh":
+		a.sandboxCommand(args)
 	case "/theme":
 		if len(args) == 0 {
 			a.beginThemeModal()
@@ -1867,6 +2278,8 @@ const helpText = `Commands
   /expand            show full tool output and reasoning
   /reasoning         show or hide thinking blocks
   /connect           connect a provider (token, URL, model); adds to the saved list
+  /import            import providers & models from other agents (shows what was found)
+  /sandbox [tgt|off] route ⟦exec⟧ over ssh (user@host[:port], key or password)
   /theme             switch light/dark theme
   /status            backend and session details
   /quit              leave NullCode

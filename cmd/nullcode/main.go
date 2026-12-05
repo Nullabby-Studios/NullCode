@@ -139,6 +139,13 @@ config (nullcode/config.json); /connect re-opens the window and /theme
 switches light/dark. Flags and environment variables override the saved
 connection for one session.
 
+/sandbox routes exec over ssh to another machine (guided dialog or
+  /sandbox user@host[:port], with optional key path, password and remote
+  dir; /sandbox off returns to local exec).
+/import offers provider configs found in other coding agents' tools
+  (Codex, Claude Code, Gemini CLI, Aider, Goose, Crush, OpenCode, Zed);
+  every entry is shown before anything is imported.
+
 Action syntax the model emits (only assistant output is parsed):
   ⟦exec⟧ command
   ⟦read⟧ path

@@ -3,7 +3,6 @@ package secure
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -83,29 +82,6 @@ func (m *Manifest) Verify(pubHex string) error {
 // into the binary (with optional runtime override already applied).
 func (m *Manifest) VerifyWithRoot() error {
 	return m.Verify(RootPubHex())
-}
-
-func LoadManifest(path string) (*Manifest, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var m Manifest
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-	if m.Schema != ManifestSchema {
-		return nil, fmt.Errorf("secure: unsupported manifest schema %q", m.Schema)
-	}
-	return &m, nil
-}
-
-func SaveManifest(path string, m *Manifest) error {
-	b, err := CanonicalJSON(m)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0o644)
 }
 
 // VerifyDir walks every file entry and checks existence, size and SHA-256.
