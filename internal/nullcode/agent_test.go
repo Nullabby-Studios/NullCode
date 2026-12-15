@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nullabby/nullcode/internal/upstream"
 )
@@ -344,5 +345,181 @@ func TestRunRefreshesSystemPromptPerTurn(t *testing.T) {
 	}
 	if !strings.Contains(fresh, "exec <shell command>") {
 		t.Fatal("second turn did not pick up the new packs")
+	}
+}
+
+func TestTrimKeepsToolGroupsIntact(t *testing.T) {
+	a := NewAgent(Config{Root: t.TempDir(), ContextTokens: 64}, nil)
+	big := strings.Repeat("x", 400)
+	a.mu.Lock()
+	a.messages = []upstream.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: big},
+		{Role: "assistant", Content: big},
+		{Role: "tool", ToolCallID: "c1", Content: big},
+		{Role: "tool", ToolCallID: "c2", Content: big},
+		{Role: "assistant", Content: "latest"},
+		{Role: "user", Content: "keep me"},
+	}
+	a.mu.Unlock()
+	a.trim()
+	msgs := a.Snapshot()
+	// Whole exchanges are dropped: the first user turn and everything it
+	// carried (including the tool group) goes, the newest turn survives.
+	if len(msgs) != 2 || msgs[0].Role != "system" || msgs[1].Content != "keep me" {
+		t.Fatalf("unexpected history after trim: %+v", msgs)
+	}
+	for i, m := range msgs {
+		if m.Role == "tool" && (i == 0 || (msgs[i-1].Role != "assistant" && msgs[i-1].Role != "tool")) {
+			t.Fatalf("orphaned tool message at %d: %+v", i, msgs)
+		}
+	}
+	if msgs[len(msgs)-1].Content != "keep me" {
+		t.Fatalf("newest exchange trimmed: %+v", msgs)
+	}
+	if msgs[0].Role != "system" {
+		t.Fatalf("system message dropped: %+v", msgs)
+	}
+}
+
+func TestTrimNoTrimWithoutLimit(t *testing.T) {
+	a := NewAgent(Config{Root: t.TempDir()}, nil)
+	big := strings.Repeat("x", 1000)
+	a.mu.Lock()
+	a.messages = []upstream.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: big},
+		{Role: "assistant", Content: big},
+	}
+	a.mu.Unlock()
+	a.trim()
+	if got := len(a.Snapshot()); got != 3 {
+		t.Fatalf("messages trimmed without a limit: %d", got)
+	}
+}
+
+func TestTrimCutStaysValidUTF8(t *testing.T) {
+	a := NewAgent(Config{Root: t.TempDir(), ContextTokens: 16}, nil)
+	// Multi-byte runes everywhere so any byte cut lands mid-rune.
+	big := strings.Repeat("é中", 500)
+	a.mu.Lock()
+	a.messages = []upstream.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: big},
+		{Role: "assistant", Content: big},
+		{Role: "user", Content: big},
+	}
+	a.mu.Unlock()
+	a.trim()
+	for i, m := range a.Snapshot() {
+		if !utf8.ValidString(m.Content) {
+			t.Fatalf("message %d is not valid UTF-8 after trim", i)
+		}
+	}
+}
+
+func TestTrimDropsAssistantToolCallsGroupWhole(t *testing.T) {
+	a := NewAgent(Config{Root: t.TempDir(), ContextTokens: 64}, nil)
+	big := strings.Repeat("x", 400)
+	tc := upstream.ToolCall{ID: "c1"}
+	tc.Function.Name = "exec"
+	tc.Function.Arguments = `{"command":"echo hi"}`
+	a.mu.Lock()
+	a.messages = []upstream.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: big},
+		{Role: "assistant", Content: big, ToolCalls: []upstream.ToolCall{tc}},
+		{Role: "tool", ToolCallID: "c1", Content: big},
+		{Role: "assistant", Content: "latest"},
+		{Role: "user", Content: "keep me"},
+	}
+	a.mu.Unlock()
+	a.trim()
+	msgs := a.Snapshot()
+	// The assistant tool_calls message and its tool result are dropped
+	// together — no dangling tool_calls, no orphaned tool result.
+	for i, m := range msgs {
+		if len(m.ToolCalls) > 0 && (i+1 >= len(msgs) || msgs[i+1].Role != "tool") {
+			t.Fatalf("assistant tool_calls without results at %d: %+v", i, msgs)
+		}
+		if m.Role == "tool" && (i == 0 || msgs[i-1].Role != "assistant") {
+			t.Fatalf("orphaned tool message at %d: %+v", i, msgs)
+		}
+	}
+	if msgs[len(msgs)-1].Content != "keep me" {
+		t.Fatalf("newest exchange trimmed: %+v", msgs)
+	}
+}
+
+func TestCompactDropsToolHistory(t *testing.T) {
+	var sawTools bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []upstream.Message `json:"messages"`
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &req)
+		for _, m := range req.Messages {
+			if len(m.ToolCalls) > 0 || m.Role == "tool" {
+				sawTools = true
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]string{"content": "did X, next Y"}}},
+		})
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	a := NewAgent(Config{Root: t.TempDir(), BaseURL: srv.URL, Model: "test"}, nil)
+	tc := upstream.ToolCall{ID: "c1"}
+	tc.Function.Name = "exec"
+	a.mu.Lock()
+	a.messages = []upstream.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "do it"},
+		{Role: "assistant", Content: "", ToolCalls: []upstream.ToolCall{tc}},
+		{Role: "tool", ToolCallID: "c1", Content: "ok"},
+		{Role: "assistant", Content: "finished"},
+	}
+	a.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.Compact(ctx); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if sawTools {
+		t.Fatal("tool history leaked into the compaction request")
+	}
+	msgs := a.Snapshot()
+	if len(msgs) != 2 || msgs[0].Role != "system" || msgs[1].Role != "user" ||
+		!strings.Contains(msgs[1].Content, "did X, next Y") {
+		t.Fatalf("history after compact = %+v", msgs)
+	}
+}
+
+func TestTrimKeepsNewestToolGroupWhenNoUserTurn(t *testing.T) {
+	a := NewAgent(Config{Root: t.TempDir(), ContextTokens: 64}, nil)
+	big := strings.Repeat("x", 400)
+	tc := upstream.ToolCall{ID: "c1"}
+	tc.Function.Name = "exec"
+	a.mu.Lock()
+	a.messages = []upstream.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: big},
+		{Role: "assistant", Content: big},
+		{Role: "user", Content: "go"},
+		{Role: "assistant", Content: "", ToolCalls: []upstream.ToolCall{tc}},
+		{Role: "tool", ToolCallID: "c1", Content: big},
+	}
+	a.mu.Unlock()
+	a.trim()
+	msgs := a.Snapshot()
+	// The in-flight tool group belongs to the newest exchange and must
+	// survive intact even though no user message follows it.
+	if len(msgs) != 4 || msgs[2].Role != "assistant" || len(msgs[2].ToolCalls) == 0 || msgs[3].Role != "tool" {
+		t.Fatalf("newest tool group trimmed: %+v", msgs)
 	}
 }

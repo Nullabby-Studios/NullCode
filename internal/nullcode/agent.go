@@ -23,6 +23,10 @@ import (
 // Config is the NullCode runtime configuration.
 const maxEditBytes = 8 << 20
 
+// maxContextTokens caps the user-set context window. Classic presets run
+// 8k…1m; the /context custom bar accepts anything in [1024, maxContextTokens].
+const maxContextTokens = 1_000_000
+
 // Config controls the agent and backend connection.
 type Config struct {
 	BaseURL         string
@@ -152,6 +156,12 @@ func NewAgent(cfg Config, emit func(Event)) *Agent {
 	}
 	// ContextTokens 0 means "no limit known": history trimming is disabled
 	// until the provider, the user, or /context supplies one.
+	if cfg.ContextTokens > maxContextTokens {
+		cfg.ContextTokens = maxContextTokens
+	}
+	if cfg.MaxTokens < 0 {
+		cfg.MaxTokens = 0
+	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 120 * time.Second
 	}
@@ -335,7 +345,7 @@ func (a *Agent) Compact(ctx context.Context) error {
 			summary.WriteString(text)
 		}
 	})
-	if err != nil {
+	if err != nil && summary.Len() == 0 {
 		if errors.Is(err, context.Canceled) {
 			a.emit(Event{Kind: "notice", Text: "compact stopped"})
 		} else {
@@ -556,6 +566,34 @@ func (a *Agent) runNative(ctx context.Context) {
 		if usage.TotalTokens > 0 {
 			a.emit(Event{Kind: "usage", Usage: usage.TotalTokens})
 		}
+		if usage.Truncated {
+			note := usage.StreamNote
+			if note == "" {
+				note = "stream ended unexpectedly"
+			}
+			a.emit(Event{Kind: "notice", Text: "stream interrupted (" + note + ") — salvaged partial response"})
+		}
+		if usage.Truncated && len(calls) > 0 {
+			// Tool-call arguments cut mid-stream are worse than useless:
+			// drop calls whose arguments are not valid JSON instead of
+			// executing a half-formed call.
+			kept := calls[:0]
+			dropped := 0
+			for _, c := range calls {
+				if c.Function.Arguments != "" && !json.Valid([]byte(c.Function.Arguments)) {
+					dropped++
+					continue
+				}
+				kept = append(kept, c)
+			}
+			calls = kept
+			if dropped > 0 {
+				a.emit(Event{Kind: "notice", Text: fmt.Sprintf("dropped %d incomplete tool call%s from the interrupted stream", dropped, pluralS(dropped))})
+			}
+		}
+		if usage.FinishReason == "length" && len(calls) == 0 {
+			a.emit(Event{Kind: "notice", Text: "output limit reached (finish=length) — thinking/answer truncated; raise the context window with /context (up to 1m)"})
+		}
 
 		if len(calls) == 0 {
 			a.mu.Lock()
@@ -668,12 +706,18 @@ func (a *Agent) runProtocol(ctx context.Context) {
 		})
 		actions := filter.Finish(hooks)
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				a.emit(Event{Kind: "notice", Text: "stopped"})
-			} else {
-				a.emit(Event{Kind: "error", Text: err.Error()})
+				return
 			}
-			return
+			if len(actions) == 0 && filter.Prose() == "" {
+				a.emit(Event{Kind: "error", Text: err.Error()})
+				return
+			}
+			// Partial output survived the interrupted stream: keep the
+			// actions (Filter marks cut write/patch bodies incomplete, so
+			// they fail safe) and let the model continue from the results.
+			a.emit(Event{Kind: "notice", Text: "stream interrupted (" + err.Error() + ") — salvaged partial response"})
 		}
 		if ctx.Err() != nil {
 			a.emit(Event{Kind: "notice", Text: "stopped"})
@@ -681,6 +725,13 @@ func (a *Agent) runProtocol(ctx context.Context) {
 		}
 		if usage.TotalTokens > 0 {
 			a.emit(Event{Kind: "usage", Usage: usage.TotalTokens})
+		}
+		if usage.Truncated {
+			note := usage.StreamNote
+			if note == "" {
+				note = "stream ended unexpectedly"
+			}
+			a.emit(Event{Kind: "notice", Text: "stream interrupted (" + note + ") — salvaged partial response"})
 		}
 
 		a.mu.Lock()
@@ -691,6 +742,9 @@ func (a *Agent) runProtocol(ctx context.Context) {
 		a.mu.Unlock()
 
 		if len(actions) == 0 {
+			if usage.FinishReason == "length" {
+				a.emit(Event{Kind: "notice", Text: "output limit reached (finish=length) — thinking/answer truncated before any action; raise the context window with /context (up to 1m) or lower /effort"})
+			}
 			return
 		}
 		finished := false
@@ -1285,10 +1339,32 @@ func (a *Agent) trim() {
 		}
 		return n
 	}
+	// Drop the oldest exchange while over budget. An exchange starts at a
+	// user message and runs through every following assistant/tool message
+	// up to the next user message. Cutting anywhere inside a tool group
+	// (assistant tool_calls + its tool results) would leave orphans the
+	// backend rejects with a 400, so only whole exchanges are dropped, and
+	// the newest exchange (everything after the last user message) is
+	// never touched.
 	for len(a.messages) > 4 && size() > maxChars {
-		keep := make([]upstream.Message, 0, len(a.messages)-2)
-		keep = append(keep, a.messages[0])
-		keep = append(keep, a.messages[3:]...)
+		last := len(a.messages) - 1
+		for last > 0 && a.messages[last].Role != "user" {
+			last--
+		}
+		start := 1
+		for start < last && a.messages[start].Role != "user" {
+			start++
+		}
+		if start >= last {
+			break // nothing before the newest exchange to drop
+		}
+		end := start + 1
+		for end < last && a.messages[end].Role != "user" {
+			end++
+		}
+		keep := make([]upstream.Message, 0, len(a.messages)-(end-start))
+		keep = append(keep, a.messages[:start]...)
+		keep = append(keep, a.messages[end:]...)
 		a.messages = keep
 	}
 	if size() > maxChars {
@@ -1301,6 +1377,11 @@ func (a *Agent) trim() {
 			}
 			if cut <= 0 {
 				continue
+			}
+			// Align the cut to a rune boundary so the kept head stays
+			// valid UTF-8 (a mid-rune cut would corrupt the message).
+			for cut < len(c) && c[cut]&0xC0 == 0x80 {
+				cut++
 			}
 			a.messages[i].Content = c[:len(c)-cut] + "\n…[trimmed]…"
 			break

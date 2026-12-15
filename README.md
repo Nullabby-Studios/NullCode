@@ -74,5 +74,9 @@ it from git).
   had configured, shown and confirmed in the dialog — to NullCode. `/sandbox
   user@host[:port]` (or the guided dialog) routes `⟦exec⟧` to that machine
   over ssh — key, password, or agent auth — `/sandbox off` returns to local.
+- `/context` sets the context window: presets (`auto`, 8k…1m) or a custom
+  bar (`/context 200k`, `… 1m`; max 1,000,000 tokens). Mouse reporting is off
+  by default so click-drag selects text natively (`/mouse` toggles it back
+  on); `Ctrl+Y` or `/copy` yanks the last reply to the system clipboard.
 - The agent acts through one-line directives (`⟦exec⟧`, `⟦write⟧`,
   `⟦patch⟧`, `⟦done⟧`, …) or native tool calls — switchable with `/tools`.

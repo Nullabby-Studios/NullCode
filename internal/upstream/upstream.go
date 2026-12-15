@@ -65,8 +65,11 @@ func (u *Upstream) SetTLS(pin, certFile, keyFile string) error {
 
 // New builds a streaming client with a hardened transport: no redirects
 // (a hostile backend must never be able to bounce prompts or the bearer
-// key to another host), bounded dial/header phases (streaming itself is
-// unbounded), and 8 MiB response-header body caps.
+// key to another host), bounded dial/handshake phases, and 8 MiB
+// response-header body caps. There is deliberately NO response-header
+// timeout: thinking models routinely spend minutes before their first
+// token, and a 60s header deadline used to abort exactly those turns
+// mid-thought. The caller's context (Ctrl+C) bounds the wait instead.
 func New(base, key string) *Upstream {
 	base = strings.TrimRight(base, "/")
 	if !strings.HasSuffix(base, "/v1") {
@@ -80,12 +83,11 @@ func New(base, key string) *Upstream {
 				return fmt.Errorf("upstream: redirect refused (backend must not redirect)")
 			},
 			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-				TLSHandshakeTimeout:   5 * time.Second,
-				ResponseHeaderTimeout: 60 * time.Second,
-				MaxIdleConns:          16,
-				IdleConnTimeout:       90 * time.Second,
+				Proxy:               http.ProxyFromEnvironment,
+				DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+				TLSHandshakeTimeout: 5 * time.Second,
+				MaxIdleConns:        16,
+				IdleConnTimeout:     90 * time.Second,
 			},
 		},
 	}
@@ -127,6 +129,11 @@ type Usage struct {
 	FinishReason     string `json:"-"`
 	CompletionTokens int64  `json:"completion_tokens"`
 	TotalTokens      int64  `json:"total_tokens"`
+	// Truncated reports that the stream ended abnormally (no [DONE], no
+	// finish_reason, or an abrupt close such as a proxy dropping the SSE
+	// body) but partial output was salvaged. StreamNote says why.
+	Truncated  bool   `json:"-"`
+	StreamNote string `json:"-"`
 }
 
 type DeltaFn func(kind, text string) // kind: "content" | "reasoning"
@@ -306,8 +313,16 @@ func (u *Upstream) Stream(ctx context.Context, o Options, fn DeltaFn) (Usage, []
 		return Usage{}, nil, fmt.Errorf("upstream %s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
 
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 1024*1024), 8*1024*1024)
+	// NOTE: no Scanner here. The old bufio.Scanner loop (one JSON payload per
+	// physical line) silently dropped chunks many OpenAI-compatible gateways
+	// send: SSE events whose JSON is split across several `data:` lines, and
+	// deltas whose content is an array of parts instead of a string. Worse,
+	// any read error (a proxy closing an SSE body without its terminating
+	// chunk shows up here as "unexpected EOF", even after a complete
+	// finish_reason) discarded the whole response — thinking and tool calls
+	// included. The reader below honours real SSE framing, tolerates
+	// arbitrarily long lines, and salvages partial output.
+	rd := bufio.NewReaderSize(resp.Body, 64*1024)
 	var usage Usage
 	var acc strings.Builder
 	var reasonAcc strings.Builder
@@ -318,21 +333,19 @@ func (u *Upstream) Stream(ctx context.Context, o Options, fn DeltaFn) (Usage, []
 	tcalls := map[int]*tcAcc{}
 	var tcOrder []int
 	finish := ""
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	sawDone := false
+	streamErr := ""
+	dispatch := func(payload string) {
 		if payload == "[DONE]" {
-			break
+			sawDone = true
+			return
 		}
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-					Reasoning        string `json:"reasoning"`
+					Content          json.RawMessage `json:"content"`
+					ReasoningContent json.RawMessage `json:"reasoning_content"`
+					Reasoning        json.RawMessage `json:"reasoning"`
 					ToolCalls        []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
@@ -345,10 +358,14 @@ func (u *Upstream) Stream(ctx context.Context, o Options, fn DeltaFn) (Usage, []
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
-			Usage *Usage `json:"usage"`
+			Usage *Usage          `json:"usage"`
+			Error json.RawMessage `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			continue
+			return
+		}
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" && streamErr == "" {
+			streamErr = errPayloadText(chunk.Error)
 		}
 		if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
 			usage = *chunk.Usage
@@ -362,18 +379,18 @@ func (u *Upstream) Stream(ctx context.Context, o Options, fn DeltaFn) (Usage, []
 			// Some gateways mirror the same thinking text into both
 			// "reasoning_content" and "reasoning"; prefer the first and
 			// skip the duplicate or every delta would be emitted twice.
-			if txt := ch.Delta.ReasoningContent; txt != "" {
+			if txt := deltaText(ch.Delta.ReasoningContent, true); txt != "" {
 				reasonAcc.WriteString(txt)
 				if fn != nil {
 					fn("reasoning", txt)
 				}
-			} else if txt := ch.Delta.Reasoning; txt != "" {
+			} else if txt := deltaText(ch.Delta.Reasoning, true); txt != "" {
 				reasonAcc.WriteString(txt)
 				if fn != nil {
 					fn("reasoning", txt)
 				}
 			}
-			if txt := ch.Delta.Content; txt != "" {
+			if txt := deltaText(ch.Delta.Content, false); txt != "" {
 				acc.WriteString(txt)
 				if fn != nil {
 					fn("content", txt)
@@ -399,8 +416,70 @@ func (u *Upstream) Stream(ctx context.Context, o Options, fn DeltaFn) (Usage, []
 			}
 		}
 	}
-	if err := sc.Err(); err != nil && !errors.Is(err, context.Canceled) {
-		return usage, nil, err
+
+	// Read SSE events: `data:` lines accumulate until a blank line dispatches
+	// the event. A final unterminated line at EOF is still processed.
+	var dataLines []string
+	flush := func() {
+		if len(dataLines) == 0 {
+			return
+		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = nil
+		dispatch(payload)
+	}
+	var readErr error
+	for {
+		line, err := readSSELine(rd)
+		if line == "" && err == nil {
+			flush() // blank line: dispatch the assembled event
+		} else if line != "" {
+			if strings.HasPrefix(line, "data:") {
+				dataLines = append(dataLines, strings.TrimPrefix(line, "data:"))
+			}
+			// event:/id:/retry:/comment lines are ignored.
+		}
+		if err != nil {
+			readErr = err
+			break
+		}
+		if sawDone {
+			break
+		}
+	}
+	flush()
+
+	canceled := errors.Is(readErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+	haveOutput := acc.Len() > 0 || reasonAcc.Len() > 0 || len(tcOrder) > 0
+	if streamErr != "" && !haveOutput && finish == "" {
+		return usage, nil, errors.New("upstream: " + streamErr)
+	}
+	if canceled {
+		if readErr != nil {
+			return usage, nil, readErr
+		}
+		return usage, nil, ctx.Err()
+	}
+	truncated := false
+	note := streamErr
+	abnormal := readErr != nil && !errors.Is(readErr, io.EOF)
+	switch {
+	case abnormal && (finish != "" || sawDone || haveOutput):
+		// The body was cut (e.g. "unexpected EOF" from a proxy dropping the
+		// chunked terminator) but we already hold usable output. Salvage it
+		// instead of discarding thinking/tool calls over a framing hiccup.
+		truncated = true
+		if note == "" {
+			note = readErr.Error()
+		}
+	case abnormal:
+		return usage, nil, fmt.Errorf("stream: %w", readErr)
+	case !sawDone && finish == "" && haveOutput:
+		// Clean EOF mid-message: the server just stopped sending.
+		truncated = true
+		if note == "" {
+			note = "stream ended without finish_reason"
+		}
 	}
 	var calls []ToolCall
 	for _, idx := range tcOrder {
@@ -420,5 +499,91 @@ func (u *Upstream) Stream(ctx context.Context, o Options, fn DeltaFn) (Usage, []
 	usage.CompletionTokens += int64(len(reasonAcc.String()) / 4)
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	usage.FinishReason = finish
+	usage.Truncated = truncated
+	usage.StreamNote = note
 	return usage, calls, nil
+}
+
+// maxSSELine bounds a single SSE line so a hostile or broken backend cannot
+// make the client buffer unboundedly. 16 MiB is far beyond any real delta.
+const maxSSELine = 16 << 20
+
+// readSSELine reads one \n-terminated line (returned without the terminator
+// or a trailing \r), tolerating lines longer than the reader buffer. A final
+// unterminated line is returned together with the read error (io.EOF).
+func readSSELine(r *bufio.Reader) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			buf = append(buf, frag...)
+			if len(buf) > maxSSELine {
+				return string(buf), errors.New("upstream: SSE line too long")
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return strings.TrimRight(string(buf), "\r\n"), err
+	}
+}
+
+// deltaText extracts text from a delta field that may be a plain string
+// (the common OpenAI shape) or an array of content parts (returned by some
+// gateways): [{"type":"text","text":"…"}] for content and
+// [{"type":"thinking","thinking":"…"}] for reasoning.
+func deltaText(raw json.RawMessage, reasoning bool) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Type      string `json:"type"`
+		Text      string `json:"text"`
+		Content   string `json:"content"`
+		Thinking  string `json:"thinking"`
+		Reasoning string `json:"reasoning"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		switch {
+		case reasoning:
+			switch {
+			case p.Thinking != "":
+				b.WriteString(p.Thinking)
+			case p.Reasoning != "":
+				b.WriteString(p.Reasoning)
+			case p.Type == "" || p.Type == "thinking" || p.Type == "reasoning" || p.Type == "text":
+				b.WriteString(p.Text)
+			}
+		case p.Type == "" || p.Type == "text" || p.Type == "output_text":
+			if p.Text != "" {
+				b.WriteString(p.Text)
+			} else {
+				b.WriteString(p.Content)
+			}
+		}
+	}
+	return b.String()
+}
+
+// errPayloadText renders an SSE error payload ({"message":…} or a string).
+func errPayloadText(raw json.RawMessage) string {
+	var e struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &e) == nil && e.Message != "" {
+		return e.Message
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return strings.TrimSpace(string(raw))
 }

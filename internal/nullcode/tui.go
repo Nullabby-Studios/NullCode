@@ -2,6 +2,7 @@ package nullcode
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/url"
 	"os"
@@ -63,6 +64,7 @@ type App struct {
 	maxScroll     int
 	expanded      bool
 	showReasoning bool
+	mouse         bool // terminal mouse reporting (wheel); off = native text selection
 
 	busy     bool
 	status   string
@@ -85,6 +87,7 @@ type App struct {
 	sessionsM *sessionsState
 	importM   *importState
 	sandboxM  *sandboxState
+	ctxM      *ctxState
 	ask       *AskPrompt
 	needsAuth bool
 	authFile  string
@@ -192,6 +195,38 @@ type sandboxState struct {
 	key    []rune
 	pass   []rune
 	dir    []rune
+	status string
+}
+
+// ctxPreset is one row of the /context dialog. The custom row has val -1 and
+// opens the free-text size bar instead of applying directly.
+type ctxPreset struct {
+	label  string
+	val    int
+	desc   string
+	custom bool
+}
+
+// ctxPresets are the classic context-window sizes, up to 1M, plus custom.
+var ctxPresets = []ctxPreset{
+	{"auto", 0, "use provider info, none otherwise", false},
+	{"8k", 8192, "8,192 tokens", false},
+	{"16k", 16384, "16,384 tokens", false},
+	{"32k", 32768, "32,768 tokens", false},
+	{"64k", 65536, "65,536 tokens", false},
+	{"128k", 131072, "131,072 tokens", false},
+	{"256k", 262144, "262,144 tokens", false},
+	{"512k", 524288, "524,288 tokens", false},
+	{"1m", 1000000, "1,000,000 tokens", false},
+	{"custom…", -1, "type your own size (1024…1,000,000)", true},
+}
+
+// ctxState is the /context dialog: preset list, or the custom bar where the
+// user types any size ("200000", "200k", "1m", …) up to 1M.
+type ctxState struct {
+	sel    int
+	custom bool // custom bar is open
+	input  []rune
 	status string
 }
 
@@ -312,7 +347,11 @@ func (a *App) run() error {
 		return err
 	}
 	enableVT()
-	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H")
+	// Mouse reporting stays OFF by default: with ?1000h/?1002h/?1006h set,
+	// terminals forward drag events to the app instead of selecting text, so
+	// nothing in NullCode could be copy-pasted. /mouse re-enables reporting
+	// (wheel scrolling) for users who prefer it over native selection.
+	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[2J\x1b[H")
 	defer func() {
 		fmt.Print("\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l")
 		_ = term.Restore(fd, old)
@@ -1194,6 +1233,10 @@ func (a *App) handleKey(k key) {
 		a.handleSandboxKey(k)
 		return
 	}
+	if a.ctxM != nil {
+		a.handleCtxKey(k)
+		return
+	}
 	if a.ask != nil {
 		switch k.typ {
 		case "enter":
@@ -1291,6 +1334,8 @@ func (a *App) handleKey(k key) {
 		a.clampScroll()
 	case "ctrl-o":
 		a.expanded = !a.expanded
+	case "copy":
+		a.copyLast()
 	case "ctrl-l":
 		fmt.Print("\x1b[2J")
 	case "ctrl-c":
@@ -1400,9 +1445,11 @@ var slashCommands = []compItem{
 	{"/think", "enable or disable model thinking"},
 	{"/effort", "reasoning effort (low/medium/high)"},
 	{"/compact", "summarize and free context window space"},
-	{"/context", "set the context limit (auto/8k/…/128k)"},
+	{"/context", "context window (auto/8k…/1m or custom)"},
 	{"/yolo", "skip exec/write/patch approvals"},
 	{"/expand", "show full tool output and reasoning"},
+	{"/copy", "copy last assistant message to clipboard"},
+	{"/mouse", "toggle mouse reporting (off = selectable text)"},
 	{"/reasoning", "show or hide thinking blocks"},
 	{"/connect", "connect a provider (token, URL, model)"},
 	{"/import", "import providers & models from other agents"},
@@ -1869,6 +1916,12 @@ func (a *App) ctxLimit() int {
 // applyCtxLimit stores a user-set context limit (0 = auto) and pushes the
 // effective value to the agent.
 func (a *App) applyCtxLimit(n int) {
+	if n < 0 {
+		n = 0
+	}
+	if n > maxContextTokens {
+		n = maxContextTokens
+	}
 	a.cfg.ContextTokens = n
 	a.syncCtxLimit()
 	msg := "context limit: "
@@ -1891,26 +1944,193 @@ func (a *App) syncCtxLimit() {
 	}
 }
 
-// beginCtxModal opens the /context dialog with limit presets.
+// beginCtxModal opens the /context dialog: classic presets up to 1M, plus a
+// custom bar for any size in between.
 func (a *App) beginCtxModal() {
-	a.choice = &choicePicker{
-		title: "Context limit",
-		choices: []choiceItem{
-			{"auto", "use provider info, none otherwise"},
-			{"8192", "8k tokens"},
-			{"16384", "16k tokens"},
-			{"32768", "32k tokens"},
-			{"65536", "64k tokens"},
-			{"131072", "128k tokens"},
-		},
-		apply: func(v string) {
-			n, err := strconv.Atoi(v)
-			if err != nil {
+	sel := 0
+	for i, p := range ctxPresets {
+		if !p.custom && p.val == a.cfg.ContextTokens {
+			sel = i
+			break
+		}
+	}
+	a.ctxM = &ctxState{sel: sel}
+}
+
+// parseCtxTokens parses a context size: "auto" (0), a plain token count
+// ("200000"), or a suffixed one ("200k", "1.5m"). Range is enforced:
+// [1024, 1_000_000]. Suffixed units are decimal (k = 1000, m = 1,000,000).
+func parseCtxTokens(s string) (int, error) {
+	t := strings.ToLower(strings.TrimSpace(s))
+	t = strings.NewReplacer(",", "", "_", "", " ", "").Replace(t)
+	if t == "" || t == "auto" {
+		return 0, nil
+	}
+	mult := 1.0
+	num := t
+	switch {
+	case strings.HasSuffix(t, "m"):
+		mult, num = 1_000_000, strings.TrimSuffix(t, "m")
+	case strings.HasSuffix(t, "k"):
+		mult, num = 1000, strings.TrimSuffix(t, "k")
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil || f <= 0 {
+		return 0, fmt.Errorf("context: %q is not a token count — use e.g. 200000, 200k or 1m", s)
+	}
+	n := int(f*mult + 0.5)
+	if n < 1024 {
+		return 0, fmt.Errorf("context: minimum is 1024 tokens")
+	}
+	if n > maxContextTokens {
+		return 0, fmt.Errorf("context: maximum is 1000000 tokens (1m)")
+	}
+	return n, nil
+}
+
+// handleCtxKey drives the /context dialog: ↑↓ + Enter over the presets, or
+// free text in the custom bar. In the bar, Esc returns to the list.
+func (a *App) handleCtxKey(k key) {
+	c := a.ctxM
+	if c.custom {
+		switch k.typ {
+		case "rune":
+			if k.r < 32 {
 				return
 			}
+			c.input = append(c.input, k.r)
+			c.status = ""
+		case "paste":
+			txt := sanitizeText(strings.ReplaceAll(k.text, "\r\n", " "))
+			txt = strings.ReplaceAll(txt, "\n", " ")
+			txt = strings.ReplaceAll(txt, "\r", " ")
+			if txt != "" {
+				c.input = append(c.input, []rune(txt)...)
+				c.status = ""
+			}
+		case "backspace":
+			if len(c.input) > 0 {
+				c.input = c.input[:len(c.input)-1]
+			}
+			c.status = ""
+		case "enter", "tab":
+			n, err := parseCtxTokens(string(c.input))
+			if err != nil {
+				c.status = err.Error()
+				return
+			}
+			a.ctxM = nil
 			a.applyCtxLimit(n)
-		},
+		case "esc", "ctrl-c":
+			c.custom = false
+			c.status = ""
+		case "ctrl-d":
+			a.shutdown()
+		}
+		return
 	}
+	switch k.typ {
+	case "up":
+		if c.sel > 0 {
+			c.sel--
+		}
+	case "down":
+		if c.sel < len(ctxPresets)-1 {
+			c.sel++
+		}
+	case "rune":
+		if k.r == 'c' || k.r == 'C' {
+			c.custom = true
+			c.input = nil
+			c.status = ""
+		}
+	case "enter", "tab":
+		p := ctxPresets[c.sel]
+		if p.custom {
+			c.custom = true
+			c.input = nil
+			c.status = ""
+			return
+		}
+		a.ctxM = nil
+		a.applyCtxLimit(p.val)
+	case "esc", "ctrl-c":
+		a.ctxM = nil
+	case "ctrl-d":
+		a.shutdown()
+	}
+}
+
+// setMouse toggles terminal mouse reporting. Off (the default) lets the
+// terminal treat drags as text selection, so transcript text can be copied
+// natively; PgUp/PgDn still scroll. On restores wheel reports for the app.
+func (a *App) setMouse(on bool) {
+	a.mouse = on
+	if on {
+		fmt.Print("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+	} else {
+		fmt.Print("\x1b[?1006l\x1b[?1002l\x1b[?1000l")
+	}
+	a.dirty = true
+}
+
+// osc52Copy builds the OSC 52 escape that asks the terminal to place text on
+// the clipboard. Works over ssh too (the local terminal does the storing).
+// Payloads past ~1MB get truncated at a rune boundary — most terminals cap
+// OSC 52 well below that anyway.
+func osc52Copy(text string) string {
+	if len(text) > 1_000_000 {
+		cut := 1_000_000
+		for cut > 0 && text[cut]&0xC0 == 0x80 {
+			cut--
+		}
+		text = text[:cut]
+	}
+	return "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\a"
+}
+
+// copySource picks what /copy and Ctrl+Y yank: the latest assistant message,
+// or failing that the latest non-empty block.
+func (a *App) copySource() (string, string) {
+	for i := len(a.blocks) - 1; i >= 0; i-- {
+		b := a.blocks[i]
+		if b.kind == bAssistant && strings.TrimSpace(b.text) != "" {
+			return strings.TrimRight(b.text, "\n"), "last assistant message"
+		}
+	}
+	for i := len(a.blocks) - 1; i >= 0; i-- {
+		b := a.blocks[i]
+		if strings.TrimSpace(b.text) != "" {
+			return strings.TrimRight(b.text, "\n"), "last " + b.label + " block"
+		}
+	}
+	return "", ""
+}
+
+// copyAllText renders the whole transcript as plain text for /copy all.
+func (a *App) copyAllText() string {
+	var b strings.Builder
+	for _, blk := range a.blocks {
+		if strings.TrimSpace(blk.text) == "" {
+			continue
+		}
+		b.WriteString(blk.label)
+		b.WriteString(":\n")
+		b.WriteString(strings.TrimRight(blk.text, "\n"))
+		b.WriteString("\n\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// copyLast yanks the latest assistant message to the system clipboard.
+func (a *App) copyLast() {
+	text, label := a.copySource()
+	if text == "" {
+		a.appendBlock(bNotice, "notice", "nothing to copy yet", "", false)
+		return
+	}
+	fmt.Print(osc52Copy(text))
+	a.appendBlock(bNotice, "notice", fmt.Sprintf("copied %d chars (%s) to clipboard — paste with Ctrl+Shift+V", len([]rune(text)), label), "", false)
 }
 
 func (a *App) handleSessionsKey(k key) {
@@ -2085,13 +2305,9 @@ func (a *App) command(text string) {
 			a.beginCtxModal()
 			return
 		}
-		if strings.ToLower(args[0]) == "auto" {
-			a.applyCtxLimit(0)
-			return
-		}
-		n, err := strconv.Atoi(args[0])
-		if err != nil || n < 0 {
-			a.appendBlock(bNotice, "notice", "usage: /context auto|<tokens>", "", false)
+		n, err := parseCtxTokens(args[0])
+		if err != nil {
+			a.appendBlock(bNotice, "notice", err.Error()+" — usage: /context auto|<tokens>|<n>k|<n>m", "", false)
 			return
 		}
 		a.applyCtxLimit(n)
@@ -2140,6 +2356,25 @@ func (a *App) command(text string) {
 		a.beginImport()
 	case "/sandbox", "/ssh":
 		a.sandboxCommand(args)
+	case "/copy":
+		if len(args) > 0 && strings.EqualFold(args[0], "all") {
+			text := a.copyAllText()
+			if text == "" {
+				a.appendBlock(bNotice, "notice", "nothing to copy yet", "", false)
+				return
+			}
+			fmt.Print(osc52Copy(text))
+			a.appendBlock(bNotice, "notice", fmt.Sprintf("copied %d chars (full transcript) to clipboard — paste with Ctrl+Shift+V", len([]rune(text))), "", false)
+			return
+		}
+		a.copyLast()
+	case "/mouse":
+		a.setMouse(toggleFlag(a.mouse, args))
+		if a.mouse {
+			a.appendBlock(bNotice, "notice", "mouse reporting on — wheel scrolls; text selection needs Shift+drag in most terminals", "", false)
+		} else {
+			a.appendBlock(bNotice, "notice", "mouse reporting off — click-drag selects text natively; PgUp/PgDn scroll", "", false)
+		}
 	case "/theme":
 		if len(args) == 0 {
 			a.beginThemeModal()
@@ -2278,9 +2513,11 @@ const helpText = `Commands
   /think on|off      enable or disable model thinking
   /effort            reasoning effort (default/minimal/low/medium/high)
   /compact           summarize and replace history to free context
-  /context auto|n    set the context limit (auto = provider info)
+  /context auto|n   context window: presets to 1m, or custom (200k, 1m); max 1,000,000
   /yolo on|off       skip exec/write/patch approvals
   /expand            show full tool output and reasoning
+  /copy [all]        copy last assistant message (or transcript) to clipboard
+  /mouse on|off      mouse reporting; off (default) lets terminals select text
   /reasoning         show or hide thinking blocks
   /connect           connect a provider (token, URL, model); adds to the saved list
   /import            import providers & models from other agents (shows what was found)
@@ -2306,8 +2543,8 @@ Tools (assistant output only)
   ⟦done⟧
 
 Keys
-  Enter send · ↑↓ history · PgUp/PgDn or mouse wheel scroll
-  Ctrl+O expand · Ctrl+C stop · Ctrl+D quit`
+  Enter send · ↑↓ history · PgUp/PgDn scroll (wheel too when /mouse on)
+  Ctrl+Y copy last reply · Ctrl+O expand · Ctrl+C stop · Ctrl+D quit`
 
 const initPromptText = `Initialize this project for future NullCode sessions.
 Inspect the repository: layout, manifests, build/test/lint commands, and code conventions.

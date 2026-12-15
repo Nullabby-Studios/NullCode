@@ -56,7 +56,7 @@ func main() {
 		root    = flag.String("root", env("NULLCODE_ROOT", ""), "project root (default: current directory)")
 		temp    = flag.Float64("temp", 0.6, "sampling temperature")
 		topP    = flag.Float64("top-p", 0.95, "nucleus sampling")
-		maxTok  = flag.Int("max-tokens", 8192, "max tokens per model turn")
+		maxTok  = flag.Int("max-tokens", 0, "max output tokens per model turn (0 = provider default, no cap — an 8k cap truncates long thinking)")
 		steps   = flag.Int("steps", 32, "max tool steps per user turn")
 		timeout = flag.Duration("timeout", 120*time.Second, "per-command timeout for exec")
 		think   = flag.Bool("think", envBool("NULLCODE_THINK", true), "enable model reasoning (Qwen thinking)")
@@ -121,12 +121,12 @@ Flags:
   -root DIR        project root (default: current directory)
   -temp F          sampling temperature (default 0.6)
   -top-p F         nucleus sampling (default 0.95)
-  -max-tokens N    max tokens per model turn (default 8192)
+  -max-tokens N    max output tokens per model turn (default 0 = provider default, no cap)
   -steps N         max tool steps per user turn (default 32)
   -timeout D       per-command timeout (default 120s)
   -think=BOOL      enable Qwen thinking (default true)
   -yolo=BOOL       skip exec/write/patch approvals (default false)
-  -ctx N           context budget in tokens (default 32768)
+  -ctx N           context window in tokens (0 = provider info; /context in-app accepts up to 1m)
   -version         print version
 
 Environment:

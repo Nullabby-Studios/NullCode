@@ -169,6 +169,8 @@ func readKeys(r io.Reader, out chan<- key) {
 			send(key{typ: "ctrl-w"})
 		case b == 15:
 			send(key{typ: "ctrl-o"})
+		case b == 25:
+			send(key{typ: "copy"}) // Ctrl+Y: yank last assistant message
 		case b == 13 || b == 10:
 			send(key{typ: "enter"})
 		case b == 127 || b == 8:

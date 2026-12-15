@@ -42,7 +42,7 @@ func (a *App) frame() string {
 		lines = lines[len(lines)-h:]
 	}
 	if a.connect != nil || a.functions != nil || a.palette != nil || a.picker != nil ||
-		a.choice != nil || a.sessionsM != nil || a.importM != nil || a.sandboxM != nil {
+		a.choice != nil || a.sessionsM != nil || a.importM != nil || a.sandboxM != nil || a.ctxM != nil {
 		mw := w - 10
 		if mw > 84 {
 			mw = 84
@@ -66,6 +66,8 @@ func (a *App) frame() string {
 			ml = a.importModal(mw)
 		case a.sandboxM != nil:
 			ml = a.sandboxModal(mw)
+		case a.ctxM != nil:
+			ml = a.ctxModal(mw)
 		default:
 			ml = a.paletteModal(mw)
 		}
@@ -98,7 +100,7 @@ func (a *App) frame() string {
 		b.WriteString(line)
 	}
 	if a.approval == nil && a.connect == nil && a.functions == nil && a.palette == nil &&
-		a.picker == nil && a.choice == nil && a.sessionsM == nil && a.importM == nil && a.sandboxM == nil {
+		a.picker == nil && a.choice == nil && a.sessionsM == nil && a.importM == nil && a.sandboxM == nil && a.ctxM == nil {
 		col := a.cursorCol
 		if col < 1 {
 			col = 1
@@ -570,7 +572,14 @@ func (a *App) blockLines(b *Block, w int) []string {
 	hidden := 0
 	if limit > 0 && len(lines) > limit {
 		hidden = len(lines) - limit
-		lines = lines[:limit]
+		if b.kind == bReasoning {
+			// Thinking is a stream: show its tail. Keeping the head froze
+			// the display on the first lines while the model kept thinking
+			// below the fold — it looked cut off.
+			lines = lines[len(lines)-limit:]
+		} else {
+			lines = lines[:limit]
+		}
 	}
 	body := fgbg(bodyCol, bg)
 	if dim {
@@ -903,6 +912,61 @@ func (a *App) sandboxModal(mw int) []string {
 	}
 	out = append(out, band(mw, bgc(cWhite), nil))
 	out = append(out, modalHint(mw, "enter continue · esc cancel"))
+	out = append(out, modalBottom(mw))
+	return out
+}
+
+// ctxModal builds the /context dialog: classic presets up to 1M, the current
+// size marked, and — once "custom" is picked — a free-text bar accepting any
+// size from 1024 to 1,000,000 tokens.
+func (a *App) ctxModal(mw int) []string {
+	c := a.ctxM
+	now := "auto"
+	if n := a.ctxLimit(); n > 0 {
+		now = fmt.Sprintf("%s tok", formatCount(int64(n)))
+		if a.cfg.ContextTokens == 0 {
+			now += " (provider)"
+		}
+	}
+	out := []string{modalTop(mw, "Context window")}
+	out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+		l.put(fgbg(cMuted, cWhite), "  "+clipWidth("history kept up to this size · now: "+now, maxInt(0, mw-4)))
+	}))
+	out = append(out, band(mw, bgc(cWhite), nil))
+	for i, p := range ctxPresets {
+		i := i
+		desc := p.desc
+		if !p.custom && p.val == a.cfg.ContextTokens {
+			desc += " · ● current"
+		}
+		if i == c.sel && !c.custom {
+			out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+				l.put(fgbg(cWhite, cBlue).boldOn(), "  ❯ "+clipWidth(p.label, maxInt(0, mw-24)))
+				l.put(fgbg(cBlueSoft, cBlue), "  "+clipWidth(desc, maxInt(0, mw-l.w-4)))
+			}))
+		} else {
+			out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+				l.put(fgbg(cMuted, cWhite), "    ")
+				l.put(fgbg(cInk, cWhite), clipWidth(p.label, maxInt(0, mw-24)))
+				l.put(fgbg(cMuted, cWhite), "  "+clipWidth(desc, maxInt(0, mw-l.w-4)))
+			}))
+		}
+	}
+	if c.custom {
+		out = append(out, band(mw, bgc(cWhite), nil))
+		out = append(out, modalField(mw, "Custom tokens", string(c.input), "e.g. 200000 · 200k · 1m"))
+		if c.status != "" {
+			out = append(out, band(mw, bgc(cWhite), func(l *lw) {
+				l.put(fgbg(cCoral, cWhite), "  "+clipWidth(c.status, maxInt(0, mw-4)))
+			}))
+		}
+	}
+	out = append(out, band(mw, bgc(cWhite), nil))
+	hint := "↑↓ choose · enter select · c custom · esc close"
+	if c.custom {
+		hint = "type tokens (≤1,000,000) · enter apply · esc back"
+	}
+	out = append(out, modalHint(mw, hint))
 	out = append(out, modalBottom(mw))
 	return out
 }
